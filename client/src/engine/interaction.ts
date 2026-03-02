@@ -188,10 +188,123 @@ export const applyDragToState = (
   const joint = nextJoints[draggingId];
   if (!joint) return prev;
 
+  
+  // Special handling for collar in FK mode: ensure proper rotation with children
+  if (draggingId === 'collar' && prev.controlMode === 'FK') {
+    // Get parent position (sternum)
+    let parentPos = { x: 0, y: 0 };
+    if (joint.parent) {
+      parentPos = getWorldPosition(joint.parent, nextJoints, INITIAL_JOINTS, 'preview');
+    }
+    
+    // Calculate desired collar offset with rigid length
+    const dx = mouseWorld.x - parentPos.x;
+    const dy = mouseWorld.y - parentPos.y;
+    let newPreview = { x: dx, y: dy };
+    
+    // Maintain bone length for rigid FK rotation
+    const baseDist = Math.sqrt(joint.baseOffset.x ** 2 + joint.baseOffset.y ** 2);
+    const currentDist = Math.sqrt(newPreview.x ** 2 + newPreview.y ** 2);
+    if (currentDist > 0) {
+      const factor = baseDist / currentDist;
+      newPreview.x *= factor;
+      newPreview.y *= factor;
+    }
+    
+    // Keep rotation continuous
+    const prevA = Math.atan2(joint.previewOffset.y, joint.previewOffset.x);
+    const desiredA = Math.atan2(newPreview.y, newPreview.x);
+    const desiredD = Math.sqrt(newPreview.x ** 2 + newPreview.y ** 2);
+    if (desiredD > 0) {
+      const unwrappedA = unwrapAngleRad(prevA, desiredA);
+      newPreview = { x: Math.cos(unwrappedA) * desiredD, y: Math.sin(unwrappedA) * desiredD };
+    }
+    
+    // Update collar
+    nextJoints.collar = {
+      ...nextJoints.collar,
+      previewOffset: newPreview,
+      targetOffset: newPreview,
+      currentOffset: newPreview,
+    };
+    
+    // Children will automatically follow through the kinematic chain in the physics system
+    return { ...prev, joints: nextJoints };
+  }
+  
+  // Special handling for sacrum: rotate everything above it instead of translating
+  if (draggingId === 'sacrum') {
+    const sacrumWorld = getWorldPosition('sacrum', nextJoints, INITIAL_JOINTS, 'preview');
+    
+    // Calculate rotation based on mouse position relative to sacrum
+    const relativeMouse = { x: mouseWorld.x - sacrumWorld.x, y: mouseWorld.y - sacrumWorld.y };
+    const targetAngle = Math.atan2(relativeMouse.y, relativeMouse.x);
+    
+    // Get current forward direction of the spine (from sacrum to navel)
+    const navelWorld = getWorldPosition('navel', nextJoints, INITIAL_JOINTS, 'preview');
+    const currentForward = { x: navelWorld.x - sacrumWorld.x, y: navelWorld.y - sacrumWorld.y };
+    const currentAngle = Math.atan2(currentForward.y, currentForward.x);
+    
+    const rotation = targetAngle - currentAngle;
+    
+    // Rotate all joints in the nested kinematic chain above sacrum
+    // This respects the hierarchy: Sacrum → Navel → Sternum → Collar (Branch Point)
+    const jointsToRotate = ['navel', 'sternum', 'collar', 'neck_base', 'head', 
+                          'l_nipple', 'r_nipple', 'l_rib', 'r_rib',
+                          'l_shoulder', 'r_shoulder', 'l_elbow', 'r_elbow', 
+                          'l_wrist', 'r_wrist', 'l_fingertip', 'r_fingertip'];
+    
+    for (const jointId of jointsToRotate) {
+      const joint = nextJoints[jointId];
+      if (!joint) continue;
+      
+      const currentWorld = getWorldPosition(jointId, nextJoints, INITIAL_JOINTS, 'preview');
+      const relativePos = { x: currentWorld.x - sacrumWorld.x, y: currentWorld.y - sacrumWorld.y };
+      
+      // Apply rotation
+      const cos = Math.cos(rotation);
+      const sin = Math.sin(rotation);
+      const rotatedRelative = {
+        x: relativePos.x * cos - relativePos.y * sin,
+        y: relativePos.x * sin + relativePos.y * cos
+      };
+      
+      const newWorld = { x: rotatedRelative.x + sacrumWorld.x, y: rotatedRelative.y + sacrumWorld.y };
+      
+      // Convert back to offset relative to parent (maintains nested chain structure)
+      let parentPos = { x: 0, y: 0 };
+      if (joint.parent) {
+        parentPos = getWorldPosition(joint.parent, nextJoints, INITIAL_JOINTS, 'preview');
+      }
+      
+      const newOffset = { x: newWorld.x - parentPos.x, y: newWorld.y - parentPos.y };
+      
+      // Update all offset types to ensure consistency and prevent physics interference
+      nextJoints[jointId] = {
+        ...joint,
+        baseOffset: newOffset,
+        previewOffset: newOffset,
+        targetOffset: newOffset,
+        currentOffset: newOffset,
+      };
+    }
+    
+    // Keep sacrum fixed at its base position - no stretching, bending, or physics interference
+    nextJoints.sacrum = {
+      ...nextJoints.sacrum,
+      baseOffset: INITIAL_JOINTS.sacrum.baseOffset,
+      previewOffset: INITIAL_JOINTS.sacrum.baseOffset,
+      targetOffset: INITIAL_JOINTS.sacrum.baseOffset,
+      currentOffset: INITIAL_JOINTS.sacrum.baseOffset,
+    };
+    
+    return { ...prev, joints: nextJoints };
+  }
+
   // Control Mode Logic: Restrict dragging based on mode
   if (prev.controlMode === 'IK') {
-    // In IK, only end effectors or root can be dragged
-    if (!joint.isEndEffector && joint.id !== 'sacrum') return prev;
+    // In IK, only end effectors can be dragged (sacrum handled above)
+    if (!joint.isEndEffector) return prev;
   } else if (prev.controlMode === 'FK') {
     // In FK, root can still be moved in FK; other joints rotate below.
   } else if (prev.controlMode === 'JointDrag') {
@@ -206,6 +319,10 @@ export const applyDragToState = (
     }
     const newOffset = { x: mouseWorld.x - parentPos.x, y: mouseWorld.y - parentPos.y };
     
+    // Calculate the change from the original base offset
+    const deltaX = newOffset.x - draggingJoint.baseOffset.x;
+    const deltaY = newOffset.y - draggingJoint.baseOffset.y;
+    
     nextJoints[draggingId] = {
       ...draggingJoint,
       baseOffset: newOffset,
@@ -214,16 +331,22 @@ export const applyDragToState = (
       currentOffset: newOffset,
     };
 
+    // Enhanced mirroring: apply exact same delta to mirror joint
     if (prev.mirroring && draggingJoint.mirrorId) {
       const mirrorJoint = nextJoints[draggingJoint.mirrorId];
       if (mirrorJoint) {
-        const mOffset = { x: -newOffset.x, y: newOffset.y };
+        // Apply the same delta changes to the mirror joint
+        const mirrorNewOffset = {
+          x: mirrorJoint.baseOffset.x + deltaX,
+          y: mirrorJoint.baseOffset.y + deltaY,
+        };
+        
         nextJoints[draggingJoint.mirrorId] = {
           ...mirrorJoint,
-          baseOffset: mOffset,
-          previewOffset: mOffset,
-          targetOffset: mOffset,
-          currentOffset: mOffset,
+          baseOffset: mirrorNewOffset,
+          previewOffset: mirrorNewOffset,
+          targetOffset: mirrorNewOffset,
+          currentOffset: mirrorNewOffset,
         };
       }
     }
@@ -357,12 +480,12 @@ export const applyBalanceDragToState = (
       const hipId = ankleId === 'l_ankle' ? 'l_hip' : 'r_hip';
       const kneeId = ankleId === 'l_ankle' ? 'l_knee' : 'r_knee';
       const hipWorldStart = getWorldPosition(hipId, nextJoints, INITIAL_JOINTS, 'preview');
-      const ankleWorldTarget = pinnedWorld[ankleId];
+      const ankleWorldTarget = pinnedWorld[ankleId!];
       if (!ankleWorldTarget || !isFinitePoint(hipWorldStart) || !isFinitePoint(ankleWorldTarget)) return null;
 
       const reach =
-        jointLength(kneeId, nextJoints, INITIAL_JOINTS, prev.stretchEnabled) +
-        jointLength(ankleId, nextJoints, INITIAL_JOINTS, prev.stretchEnabled);
+        jointLength(kneeId!, nextJoints, INITIAL_JOINTS, prev.stretchEnabled) +
+        jointLength(ankleId!, nextJoints, INITIAL_JOINTS, prev.stretchEnabled);
 
       return { ankleId, hipId, kneeId, hipWorldStart, ankleWorldTarget, reach };
     })
@@ -417,7 +540,7 @@ export const applyBalanceDragToState = (
         const j = nextJoints[id];
         if (!j?.mirrorId) continue;
         if (pinnedSet.has(j.mirrorId)) continue;
-        const mirror = nextJoints[j.mirrorId];
+        const mirror = nextJoints[j.mirrorId!];
         if (!mirror) continue;
         const m = mirroredOffset(nextJoints[id].previewOffset);
         nextJoints[j.mirrorId] = { ...mirror, previewOffset: m, targetOffset: m, currentOffset: m };
@@ -434,11 +557,12 @@ export const applyBalanceDragToState = (
     draggingId === 'cranium' ||
     draggingId === 'head';
 
+  // Skip spine handle logic for spine handles to prevent interference
   if (isSpineHandle) {
     const afterWorld = getWorldPosition(draggingId, nextJoints, INITIAL_JOINTS, 'preview');
     const err = dist(afterWorld, mouseWorld);
     if (err > 1e-3) {
-      const chainIds = collectChainRootToJoint(draggingId, nextJoints, 'sacrum');
+      const chainIds = collectChainRootToJoint(draggingId, nextJoints, 'navel');
       const offsets = solveFabrikChain(chainIds, nextJoints, INITIAL_JOINTS, mouseWorld, prev.stretchEnabled);
       if (offsets) {
         for (const [id, off] of Object.entries(offsets)) {

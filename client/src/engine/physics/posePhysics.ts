@@ -17,6 +17,8 @@ const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v
 
 const degToRad = (deg: number) => (deg * Math.PI) / 180;
 
+const offsetLen = (a: Point) => Math.hypot(a.x, a.y);
+
 export type PosePhysicsInput = {
   joints: Record<string, Joint>;
   baseJoints?: Record<string, Joint>;
@@ -29,9 +31,11 @@ export type PosePhysicsInput = {
     damping?: number;
     wireCompliance?: number;
     rigidity?: string;
-    hardStop: boolean;
-    autoBend: boolean;
+    hardStop?: boolean;
+    autoBend?: boolean;
     hingeSigns?: HingeSignMap;
+    physicsMode?: string;
+    stretchEnabled?: boolean;
   };
 };
 
@@ -80,6 +84,10 @@ const BASE_BEND_REST: Record<string, number> = Object.fromEntries(
 );
 
 export const stepPosePhysics = (input: PosePhysicsInput): PosePhysicsOutput => {
+  return stepPosePhysicsInternal(input);
+};
+
+const stepPosePhysicsInternal = (input: PosePhysicsInput): PosePhysicsOutput => {
   const baseJoints = input.baseJoints ?? INITIAL_JOINTS;
   const joints = input.joints;
 
@@ -91,7 +99,26 @@ export const stepPosePhysics = (input: PosePhysicsInput): PosePhysicsOutput => {
   };
 
   const rigidity = input.options.rigidity ?? 'realistic';
-  const wireCompliance = rigidity === 'rubberhose' ? 0.05 : rigidity === 'cardboard' ? 0.0001 : Math.max(0, input.options.wireCompliance ?? 0.0015);
+  const wireCompliance =
+    rigidity === 'rubberhose'
+      ? 0.02
+      : rigidity === 'cardboard'
+        ? 0.0001
+        : Math.max(0, input.options.wireCompliance ?? 0.0015);
+  const stretchEnabled = Boolean(input.options.stretchEnabled);
+  const boneElasticCompliance =
+    rigidity === 'rubberhose' ? 0.0015 : rigidity === 'cardboard' ? 0 : 0.0005;
+
+  const connMap = (() => {
+    const m = new Map<string, (typeof CONNECTIONS)[number]>();
+    for (const c of CONNECTIONS) {
+      const a = c.from;
+      const b = c.to;
+      const key = a < b ? `${a}:${b}` : `${b}:${a}`;
+      m.set(key, c);
+    }
+    return m;
+  })();
 
   const constraints: XpbdConstraint[] = [];
   const invMass: Record<string, number> = {};
@@ -103,22 +130,33 @@ export const stepPosePhysics = (input: PosePhysicsInput): PosePhysicsOutput => {
   for (const id of Object.keys(baseJoints)) {
     const joint = joints[id] ?? baseJoints[id];
     if (!joint?.parent) continue;
-    
-    // Find matching connection to check stretchMode
-    const conn = CONNECTIONS.find(c => (c.from === joint.parent && c.to === id) || (c.from === id && c.to === joint.parent));
-    
+
+    const key = joint.parent < id ? `${joint.parent}:${id}` : `${id}:${joint.parent}`;
+    const conn = connMap.get(key);
+    const stretchMode = conn?.stretchMode ?? 'rigid';
+
+    const baseRest = baseLength(id, baseJoints);
+    let rest = baseRest;
+    if (stretchEnabled && stretchMode === 'stretch') {
+      const off = joint.previewOffset ?? joint.targetOffset ?? joint.baseOffset;
+      const len = offsetLen(off);
+      if (Number.isFinite(len) && len > 1e-6) rest = len;
+    }
+
+    const compliance = stretchMode === 'elastic' ? boneElasticCompliance : 0;
+
     const constraint: any = {
       kind: 'distance',
       a: joint.parent,
       b: id,
-      rest: baseLength(id, baseJoints),
-      compliance: 0,
+      rest,
+      compliance,
     };
-    
+
     if (conn) {
       constraint.connection = conn;
     }
-    
+
     constraints.push(constraint);
   }
 
@@ -217,7 +255,7 @@ export const stepPosePhysics = (input: PosePhysicsInput): PosePhysicsOutput => {
 };
 
 export const shouldRunPosePhysics = (state: SkeletonState): boolean => {
-  // For now, the existing UI's "Elasticity (S)" toggle drives physics mode.
-  return Boolean(state.stretchEnabled);
+  const cm = state.controlMode;
+  if (cm === 'IK' || cm === 'Hybrid' || cm === 'JointDrag') return true;
+  return Boolean(state.stretchEnabled) || Boolean(state.bendEnabled);
 };
-

@@ -32,9 +32,62 @@ const loadImage = async (src: string): Promise<HTMLImageElement> => {
   });
 };
 
-const drawReferenceLayer = (
+const loadVideo = async (src: string): Promise<HTMLVideoElement> => {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  return await new Promise((resolve, reject) => {
+    const onLoaded = () => resolve(video);
+    const onError = () => reject(new Error('Failed to load video'));
+    video.addEventListener('loadedmetadata', onLoaded, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    video.src = src;
+  });
+};
+
+const seekVideo = async (video: HTMLVideoElement, t: number): Promise<void> => {
+  const duration = Number.isFinite(video.duration) ? video.duration : 0;
+  const safeTime = duration > 0 ? clamp(t, 0, Math.max(0, duration - 0.001)) : Math.max(0, t);
+  return await new Promise((resolve) => {
+    const done = () => resolve();
+    video.addEventListener('seeked', done, { once: true });
+    video.currentTime = safeTime;
+  });
+};
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+const drawMaskImage = (args: {
+  ctx: CanvasRenderingContext2D;
+  img: HTMLImageElement;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  anchorX: number;
+  anchorY: number;
+  rotationDeg: number;
+  opacity: number;
+}) => {
+  const { ctx, img, x, y, width, height, anchorX, anchorY, rotationDeg, opacity } = args;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+  if (width <= 0 || height <= 0) return;
+
+  ctx.save();
+  ctx.globalAlpha = clamp(opacity, 0, 1);
+  ctx.translate(x, y);
+  ctx.rotate((rotationDeg * Math.PI) / 180);
+  ctx.drawImage(img, -anchorX * width, -anchorY * height, width, height);
+  ctx.restore();
+};
+
+const drawReferenceLayerMedia = (
   ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
+  media: CanvasImageSource,
+  mediaW: number,
+  mediaH: number,
   layer: SceneState['background'],
   options: { width: number; height: number },
 ) => {
@@ -43,8 +96,8 @@ const drawReferenceLayer = (
   const boxW = options.width * layer.scale;
   const boxH = options.height * layer.scale;
 
-  const iw = Math.max(1, img.naturalWidth);
-  const ih = Math.max(1, img.naturalHeight);
+  const iw = Math.max(1, mediaW);
+  const ih = Math.max(1, mediaH);
 
   let drawW = boxW;
   let drawH = boxH;
@@ -60,7 +113,7 @@ const drawReferenceLayer = (
   }
 
   ctx.globalAlpha = layer.opacity;
-  ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  ctx.drawImage(media, drawX, drawY, drawW, drawH);
   ctx.globalAlpha = 1;
 };
 
@@ -99,10 +152,38 @@ export const exportAsWebm = async (args: VideoExportArgs): Promise<void> => {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not get 2D context from canvas');
 
-  const backgroundImg =
-    scene.background.src && scene.background.visible ? await loadImage(scene.background.src) : null;
-  const foregroundImg =
-    scene.foreground.src && scene.foreground.visible ? await loadImage(scene.foreground.src) : null;
+  const backgroundMedia =
+    scene.background.src && scene.background.visible
+      ? scene.background.mediaType === 'video'
+        ? { kind: 'video' as const, video: await loadVideo(scene.background.src) }
+        : { kind: 'image' as const, img: await loadImage(scene.background.src) }
+      : null;
+  const foregroundMedia =
+    scene.foreground.src && scene.foreground.visible
+      ? scene.foreground.mediaType === 'video'
+        ? { kind: 'video' as const, video: await loadVideo(scene.foreground.src) }
+        : { kind: 'image' as const, img: await loadImage(scene.foreground.src) }
+      : null;
+  const headMaskImg =
+    scene.headMask?.src && scene.headMask.visible ? await loadImage(scene.headMask.src) : null;
+  const jointMaskImgs = new Map<string, HTMLImageElement>();
+  const loadMaskImg = async (src: string): Promise<HTMLImageElement | null> => {
+    if (!src) return null;
+    const cached = jointMaskImgs.get(src);
+    if (cached) return cached;
+    try {
+      const img = await loadImage(src);
+      jointMaskImgs.set(src, img);
+      return img;
+    } catch {
+      return null;
+    }
+  };
+  // Preload joint masks to avoid per-frame async.
+  for (const mask of Object.values(scene.jointMasks ?? {})) {
+    if (!mask?.src || !mask.visible) continue;
+    await loadMaskImg(mask.src);
+  }
 
   const stream = canvas.captureStream(fps);
   const track = stream.getVideoTracks()[0] as MediaStreamTrack & { requestFrame?: () => void };
@@ -140,13 +221,75 @@ export const exportAsWebm = async (args: VideoExportArgs): Promise<void> => {
   const centerX = (width * scale) / 2;
   const centerY = (height * scale) / 2;
 
-  const drawFrame = (pose: EnginePoseSnapshot) => {
+  const drawTextOverlays = (frame: number) => {
+    const overlays = Array.isArray(scene.textOverlays) ? scene.textOverlays : [];
+    for (const o of overlays) {
+      if (!o.visible) continue;
+      if (frame < o.startFrame || frame > o.endFrame) continue;
+
+      const text = o.text ?? '';
+      if (!text.trim()) continue;
+
+      if (o.kind === 'intertitle') {
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = o.color || '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = `${Math.max(8, (o.fontSize || 48) * scale)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial`;
+        ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+        ctx.restore();
+        continue;
+      }
+
+      ctx.save();
+      ctx.fillStyle = o.color || '#ffffff';
+      ctx.textAlign = o.align || 'center';
+      ctx.textBaseline = 'top';
+      ctx.font = `${Math.max(8, (o.fontSize || 32) * scale)}px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial`;
+      const x = o.align === 'left' ? 24 * scale : o.align === 'right' ? canvas.width - 24 * scale : canvas.width / 2;
+      const y = 20 * scale;
+      ctx.fillText(text, x, y);
+      ctx.restore();
+    }
+  };
+
+  const drawFrame = async (pose: EnginePoseSnapshot, frame: number) => {
     ctx.fillStyle = backgroundColor;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    if (backgroundImg && scene.background.visible) {
-      drawReferenceLayer(ctx, backgroundImg, scene.background, { width: width * scale, height: height * scale });
+    if (backgroundMedia && scene.background.visible) {
+      if (backgroundMedia.kind === 'video') {
+        await seekVideo(
+          backgroundMedia.video,
+          scene.background.videoStart + (frame / fps) * scene.background.videoRate,
+        );
+        drawReferenceLayerMedia(
+          ctx,
+          backgroundMedia.video,
+          backgroundMedia.video.videoWidth || canvas.width,
+          backgroundMedia.video.videoHeight || canvas.height,
+          scene.background,
+          { width: width * scale, height: height * scale },
+        );
+      } else {
+        drawReferenceLayerMedia(
+          ctx,
+          backgroundMedia.img,
+          backgroundMedia.img.naturalWidth,
+          backgroundMedia.img.naturalHeight,
+          scene.background,
+          { width: width * scale, height: height * scale },
+        );
+      }
     }
+
+    const headPos = getWorldPositionFromOffsets('head', pose.joints, baseJoints);
+    const neckBasePos = getWorldPositionFromOffsets('neck_base', pose.joints, baseJoints);
+    const headLenPx = Math.max(1, Math.hypot(headPos.x - neckBasePos.x, headPos.y - neckBasePos.y) * unitScale);
 
     // Bones
     for (const ln of lines) {
@@ -178,6 +321,94 @@ export const exportAsWebm = async (args: VideoExportArgs): Promise<void> => {
       ctx.restore();
     }
 
+    // Joint masks
+    for (const [jointId, mask] of Object.entries(scene.jointMasks ?? {})) {
+      if (!mask?.src || !mask.visible) continue;
+      const img = jointMaskImgs.get(mask.src);
+      if (!img) continue;
+      const joint = baseJoints[jointId];
+      if (!joint) continue;
+
+      const jp = getWorldPositionFromOffsets(jointId, pose.joints, baseJoints);
+      const pp = joint.parent ? getWorldPositionFromOffsets(joint.parent, pose.joints, baseJoints) : { x: jp.x, y: jp.y - 1 };
+
+      const dx = jp.x - pp.x;
+      const dy = jp.y - pp.y;
+      const boneLenPx = Math.max(1, Math.hypot(dx, dy) * unitScale);
+
+      const baseAngle = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+      const mode = mask.mode || 'cutout';
+      const rotationDeg = (mode === 'roto' ? 0 : baseAngle) + (mask.rotation || 0);
+
+      const thicknessPx = headLenPx * Math.max(0.01, mask.scale);
+      let widthPx = thicknessPx;
+      let heightPx = thicknessPx;
+      let anchorWorldX = jp.x * unitScale + centerX;
+      let anchorWorldY = jp.y * unitScale + centerY;
+
+      if (mode === 'rubberhose') {
+        anchorWorldX = ((jp.x + pp.x) / 2) * unitScale + centerX;
+        anchorWorldY = ((jp.y + pp.y) / 2) * unitScale + centerY;
+        heightPx = Math.max(1, boneLenPx * Math.max(0.05, mask.lengthScale || 1));
+        if (mask.volumePreserve) {
+          widthPx = clamp((thicknessPx * thicknessPx) / heightPx, thicknessPx * 0.15, thicknessPx * 4);
+        } else {
+          widthPx = thicknessPx;
+        }
+      }
+
+      drawMaskImage({
+        ctx,
+        img,
+        x: anchorWorldX + (mask.offsetX ?? 0) * scale,
+        y: anchorWorldY + (mask.offsetY ?? 0) * scale,
+        width: widthPx,
+        height: heightPx,
+        anchorX: mask.anchorX ?? 0.5,
+        anchorY: mask.anchorY ?? 0.5,
+        rotationDeg,
+        opacity: mask.opacity ?? 1,
+      });
+    }
+
+    // Head mask
+    if (headMaskImg && scene.headMask?.src && scene.headMask.visible) {
+      const mask = scene.headMask;
+      const dx = headPos.x - neckBasePos.x;
+      const dy = headPos.y - neckBasePos.y;
+      const boneLenPx = Math.max(1, Math.hypot(dx, dy) * unitScale);
+      const baseAngle = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+      const mode = mask.mode || 'cutout';
+      const rotationDeg = (mode === 'roto' ? 0 : baseAngle) + (mask.rotation || 0);
+
+      const thicknessPx = headLenPx * Math.max(0.01, mask.scale);
+      let widthPx = thicknessPx;
+      let heightPx = thicknessPx;
+      let anchorWorldX = headPos.x * unitScale + centerX;
+      let anchorWorldY = headPos.y * unitScale + centerY;
+      if (mode === 'rubberhose') {
+        anchorWorldX = ((headPos.x + neckBasePos.x) / 2) * unitScale + centerX;
+        anchorWorldY = ((headPos.y + neckBasePos.y) / 2) * unitScale + centerY;
+        heightPx = Math.max(1, boneLenPx * Math.max(0.05, mask.lengthScale || 1));
+        if (mask.volumePreserve) {
+          widthPx = clamp((thicknessPx * thicknessPx) / heightPx, thicknessPx * 0.15, thicknessPx * 4);
+        }
+      }
+
+      drawMaskImage({
+        ctx,
+        img: headMaskImg,
+        x: anchorWorldX + (mask.offsetX ?? 0) * scale,
+        y: anchorWorldY + (mask.offsetY ?? 0) * scale,
+        width: widthPx,
+        height: heightPx,
+        anchorX: mask.anchorX ?? 0.5,
+        anchorY: mask.anchorY ?? 0.5,
+        rotationDeg,
+        opacity: mask.opacity ?? 1,
+      });
+    }
+
     // Joints
     for (const id of Object.keys(baseJoints)) {
       const j = baseJoints[id];
@@ -195,9 +426,33 @@ export const exportAsWebm = async (args: VideoExportArgs): Promise<void> => {
       ctx.fill();
     }
 
-    if (foregroundImg && scene.foreground.visible) {
-      drawReferenceLayer(ctx, foregroundImg, scene.foreground, { width: width * scale, height: height * scale });
+    if (foregroundMedia && scene.foreground.visible) {
+      if (foregroundMedia.kind === 'video') {
+        await seekVideo(
+          foregroundMedia.video,
+          scene.foreground.videoStart + (frame / fps) * scene.foreground.videoRate,
+        );
+        drawReferenceLayerMedia(
+          ctx,
+          foregroundMedia.video,
+          foregroundMedia.video.videoWidth || canvas.width,
+          foregroundMedia.video.videoHeight || canvas.height,
+          scene.foreground,
+          { width: width * scale, height: height * scale },
+        );
+      } else {
+        drawReferenceLayerMedia(
+          ctx,
+          foregroundMedia.img,
+          foregroundMedia.img.naturalWidth,
+          foregroundMedia.img.naturalHeight,
+          scene.foreground,
+          { width: width * scale, height: height * scale },
+        );
+      }
     }
+
+    drawTextOverlays(frame);
   };
 
   await new Promise<void>((resolve, reject) => {
@@ -223,7 +478,7 @@ export const exportAsWebm = async (args: VideoExportArgs): Promise<void> => {
       for (let frame = 0; frame < frameCount; frame += 1) {
         const pose =
           sampleClipPose(timeline.clip, frame, baseJoints, { stretchEnabled }) ?? fallbackPose ?? null;
-        if (pose) drawFrame(pose);
+        if (pose) await drawFrame(pose, frame);
         track.requestFrame?.();
         await new Promise((r) => setTimeout(r, Math.round(1000 / fps)));
       }

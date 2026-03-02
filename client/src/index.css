@@ -24,10 +24,6 @@
   filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.1));
 }
 
-.grid-rings-viewport {
-  background: rgba(248, 248, 252, 0.94);
-}
-
 .data-value {
   font-family: var(--font-mono);
   letter-spacing: -0.02em;

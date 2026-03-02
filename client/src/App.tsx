@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Slider } from "@/components/ui/slider";
 import { SystemGrid } from "@/components/SystemGrid";
@@ -21,9 +21,10 @@ import {
   Terminal,
   Minus,
   X,
-  Grid
+  Grid,
+  Sparkles
 } from 'lucide-react';
-import { Joint, Point, SkeletonState, ControlMode, Connection } from './types';
+import { Joint, Point, SkeletonState, ControlMode, Connection } from './engine/types';
 import { viewModes, ViewModeId } from './viewModes';
 import { throttle, normA, d2r, r2d, clamp } from './utils';
 import { applyBalanceDragToState, applyDragToState } from './engine/interaction';
@@ -36,8 +37,11 @@ import { exportAsWebm } from './engine/export/video';
 import { applyPoseSnapshotToJoints, capturePoseSnapshot, sampleClipPose } from './engine/timeline';
 import { getGhostFrames } from './engine/onionSkin';
 import { makeDefaultState, sanitizeState, sanitizeJoints } from './engine/settings';
-import { INITIAL_JOINTS } from './engine/model';
+import { CONNECTIONS, INITIAL_JOINTS } from './engine/model';
 import { shouldRunPosePhysics, stepPosePhysics } from './engine/physics';
+import { generateProceduralPose, type ProceduralMode } from './engine/procedural';
+import { HelpTip } from './components/HelpTip';
+import { RotationWheelControl } from '@/components/RotationWheelControl';
 
 const LOCAL_STORAGE_KEY = 'bitruvius_state';
 const IMAGE_CACHE_KEY = 'bitruvius_image_cache';
@@ -115,7 +119,7 @@ const cleanupImageCache = () => {
   }
 };
 
-type WidgetKind = 'joint_masks' | 'console' | 'camera';
+type WidgetKind = 'joint_masks' | 'console' | 'camera' | 'procgen';
 
 type FloatingWidget = {
   id: string;
@@ -161,43 +165,6 @@ type GridOverlayTransform = {
   vmin: number;
 };
 
-const CONNECTIONS: Connection[] = [
-  { from: "collar", to: "l_shoulder", type: "bone", label: "L_Clavicle", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "collar", to: "r_shoulder", type: "bone", label: "R_Clavicle", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "l_shoulder", to: "l_elbow", type: "bone", label: "L_Humerus", shape: 'muscle', stretchMode: 'rigid' },
-  { from: "r_shoulder", to: "r_elbow", type: "bone", label: "R_Humerus", shape: 'muscle', stretchMode: 'rigid' },
-  { from: "l_elbow", to: "l_wrist", type: "bone", label: "L_Radius_Ulna", shape: 'tapered', stretchMode: 'rigid' },
-  { from: "r_elbow", to: "r_wrist", type: "bone", label: "R_Radius_Ulna", shape: 'tapered', stretchMode: 'rigid' },
-  { from: "l_wrist", to: "l_fingertip", type: "soft_limit", label: "L_Hand", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_wrist", to: "r_fingertip", type: "soft_limit", label: "R_Hand", shape: 'wire', stretchMode: 'rigid' },
-  { from: "l_elbow", to: "l_nipple", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_elbow", to: "r_nipple", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "l_nipple", to: "navel", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_nipple", to: "navel", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "l_rib", to: "navel", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_rib", to: "navel", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "l_rib", to: "l_hip", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_rib", to: "r_hip", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "navel", to: "l_hip", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "navel", to: "r_hip", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "sacrum", to: "l_hip", type: "bone", label: "L_Pelvis", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "sacrum", to: "r_hip", type: "bone", label: "R_Pelvis", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "l_hip", to: "l_knee", type: "bone", label: "L_Femur", shape: 'muscle', stretchMode: 'rigid' },
-  { from: "r_hip", to: "r_knee", type: "bone", label: "R_Femur", shape: 'muscle', stretchMode: 'rigid' },
-  { from: "l_knee", to: "l_ankle", type: "bone", label: "L_Tibia", shape: 'tapered', stretchMode: 'rigid' },
-  { from: "r_knee", to: "r_ankle", type: "bone", label: "R_Tibia", shape: 'tapered', stretchMode: 'rigid' },
-  { from: "l_knee", to: "sacrum", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  { from: "r_knee", to: "sacrum", type: "structural_link", shape: 'wire', stretchMode: 'rigid' },
-  // Core spine connections
-  { from: "sacrum", to: "navel", type: "bone", label: "Lower Spine", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "navel", to: "sternum", type: "bone", label: "Upper Spine", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "sternum", to: "collar", type: "bone", label: "Collar Connect", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "collar", to: "neck_base", type: "bone", label: "Neck", shape: 'cylinder', stretchMode: 'rigid' },
-  { from: "neck_base", to: "head", type: "bone", label: "Skull", shape: 'standard', stretchMode: 'rigid' },
-];
-
-const INITIAL_CONNECTIONS = [...CONNECTIONS];
-
 export default function App() {
   const [state, setState] = useState<SkeletonState>(() => {
     const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -205,24 +172,25 @@ export default function App() {
       const parsed = deserializeEngineState(saved);
       if (parsed.ok) {
         const sanitizedState = sanitizeState(parsed.rawState);
+        const defaults = makeDefaultState();
         
         // Restore cached images
         const restoredState = { ...sanitizedState };
         
-        // Restore background images
-        if (restoredState.scene.background.src) {
-          const cachedBg = restoreImageFromCache('background');
-          if (cachedBg) {
-            restoredState.scene.background.src = cachedBg;
-          }
-        }
-        
-        if (restoredState.scene.foreground.src) {
-          const cachedFg = restoreImageFromCache('foreground');
-          if (cachedFg) {
-            restoredState.scene.foreground.src = cachedFg;
-          }
-        }
+	        // Restore cached images (videos are not cached in localStorage).
+	        if (restoredState.scene.background.src && restoredState.scene.background.mediaType !== 'video') {
+	          const cachedBg = restoreImageFromCache('background');
+	          if (cachedBg) {
+	            restoredState.scene.background.src = cachedBg;
+	          }
+	        }
+	        
+	        if (restoredState.scene.foreground.src && restoredState.scene.foreground.mediaType !== 'video') {
+	          const cachedFg = restoreImageFromCache('foreground');
+	          if (cachedFg) {
+	            restoredState.scene.foreground.src = cachedFg;
+	          }
+	        }
         
         // Restore head mask
         if (restoredState.scene.headMask.src) {
@@ -243,34 +211,18 @@ export default function App() {
       }
     }
     
-    // Ensure joint masks are initialized for all joints
-    for (const jointId of Object.keys(INITIAL_JOINTS)) {
-      if (!restoredState.scene.jointMasks[jointId]) {
-        restoredState.scene.jointMasks[jointId] = {
-          src: null,
-          visible: false,
-          opacity: 1,
-          scale: 1,
-          rotation: 0,
-          offsetX: 0,
-          offsetY: 0,
-          anchorX: 0.5,
-          anchorY: 0.5,
-        };
-      }
-    }
+        // Ensure joint masks are initialized for all joints (and include all mask fields).
+        for (const jointId of Object.keys(INITIAL_JOINTS)) {
+          if (!restoredState.scene.jointMasks[jointId]) {
+            restoredState.scene.jointMasks[jointId] = { ...defaults.scene.jointMasks[jointId] };
+          }
+        }
 
     return restoredState;
   }
 }
 return makeDefaultState();
 });
-
-// Update CONNECTIONS with stretchMode
-const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
-  ...conn,
-  stretchMode: conn.stretchMode || 'rigid'
-}));
 
   useEffect(() => {
     console.log(`[bitruvius] build=${BUILD_ID}`);
@@ -301,10 +253,10 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
   }, [activePinsKey]);
 
   useEffect(() => {
-    if (state.stretchEnabled) return;
+    if (shouldRunPosePhysics(state)) return;
     dragTargetRef.current = null;
     hingeSignsRef.current = {};
-  }, [state.stretchEnabled]);
+  }, [state.controlMode, state.stretchEnabled, state.bendEnabled]);
 
   const historyCtrlRef = useRef(new HistoryController<SkeletonState>({ limit: 120 }));
   const canUndo = historyCtrlRef.current.canUndo();
@@ -342,13 +294,14 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
   const maskJointIdRef = useRef<string>('head');
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [gridRingsBgData, setGridRingsBgData] = useState<GridRingsBackgroundData | null>(null);
-  const [gridRingsEnabled, setGridRingsEnabled] = useState(true);
-  const [gridOverlayEnabled, setGridOverlayEnabled] = useState(true);
-  const [backgroundColor, setBackgroundColor] = useState('#0a0a0a');
-  const [gridOverlayTransform, setGridOverlayTransform] = useState<GridOverlayTransform | null>(null);
-  const gridRingsBg = gridRingsEnabled ? gridRingsBgData : null;
+	  const [gridRingsEnabled, setGridRingsEnabled] = useState(true);
+	  const [gridOverlayEnabled, setGridOverlayEnabled] = useState(true);
+	  const [backgroundColor, setBackgroundColor] = useState('#0a0a0a');
+	  const [procgenMode, setProcgenMode] = useState<ProceduralMode>('walk');
+	  const [procgenCycleFrames, setProcgenCycleFrames] = useState(48);
+	  const [procgenStrength, setProcgenStrength] = useState(1);
 
-  const [floatingWidgets, setFloatingWidgets] = useState<FloatingWidget[]>([]);
+	  const [floatingWidgets, setFloatingWidgets] = useState<FloatingWidget[]>([]);
   const [widgetDragging, setWidgetDragging] = useState<null | {
     id: string;
     startClientX: number;
@@ -361,7 +314,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
   const [consoleMinimized, setConsoleMinimized] = useState(false);
   const [consoleLogs, setConsoleLogs] = useState<ConsoleLogEntry[]>([]);
   const [activeLogLevels, setActiveLogLevels] = useState<Set<ConsoleLogLevel>>(
-    () => new Set(['info', 'warning', 'error', 'success']),
+    () => new Set<ConsoleLogLevel>(['info', 'warning', 'error', 'success']),
   );
 
   const addConsoleLog = useCallback((level: ConsoleLogLevel, message: string, data?: unknown) => {
@@ -386,8 +339,8 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       const x = rect ? clientX - rect.left : clientX;
       const y = rect ? clientY - rect.top : clientY;
 
-      const w = kind === 'console' ? 420 : kind === 'camera' ? 200 : 360;
-      const h = kind === 'console' ? 280 : kind === 'camera' ? 150 : 420;
+      const w = kind === 'console' ? 420 : kind === 'camera' ? 200 : kind === 'procgen' ? 300 : 360;
+      const h = kind === 'console' ? 280 : kind === 'camera' ? 150 : kind === 'procgen' ? 200 : 420;
       const id = kind + '-' + Math.random().toString(36).slice(2, 9);
 
       setFloatingWidgets((prev) => [
@@ -427,13 +380,34 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
 
     const onUp = () => setWidgetDragging(null);
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
     return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
     };
   }, [widgetDragging]);
+
+  // Update physics mode based on view mode only (JointDrag is for proportions, not 3D)
+  useEffect(() => {
+    // Only 3D view mode allows stretching, JointDrag is for proportion editing
+    const newPhysicsMode = state.viewMode === '3D' ? '3D' : '2D';
+    if (state.physicsMode !== newPhysicsMode) {
+      setStateWithHistory('update_physics_mode', (prev) => ({
+        ...prev,
+        physicsMode: newPhysicsMode,
+      }));
+    }
+  }, [state.viewMode]);
+
+  // Handle Nosferatu mode styling
+  useEffect(() => {
+    if (state.viewMode === 'nosferatu') {
+      setBackgroundColor('#000000'); // Black background
+    } else {
+      setBackgroundColor('#0a0a0a'); // Default background
+    }
+  }, [state.viewMode]);
 
   const setStateWithHistory = useCallback(
     (actionId: string, update: (prev: SkeletonState) => SkeletonState) => {
@@ -491,9 +465,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     downloadSvg(svg, {
       width: canvasSize.width,
       height: canvasSize.height,
-      backgroundColor: gridRingsBg ? 'rgba(248, 248, 252, 0.94)' : '#0a0a0a',
+      backgroundColor,
     });
-  }, [canvasSize.height, canvasSize.width, gridRingsBg]);
+  }, [backgroundColor, canvasSize.height, canvasSize.width]);
 
   const exportPng = useCallback(async () => {
     const svg = svgRef.current;
@@ -503,13 +477,13 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       await downloadPngFromSvg(svg, {
         width: canvasSize.width,
         height: canvasSize.height,
-        backgroundColor: gridRingsBg ? 'rgba(248, 248, 252, 0.94)' : '#0a0a0a',
+        backgroundColor,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       alert(`Export failed: ${message}`);
     }
-  }, [canvasSize.height, canvasSize.width, gridRingsBg]);
+  }, [backgroundColor, canvasSize.height, canvasSize.width]);
 
   const exportVideo = useCallback(async () => {
     if (!canvasSize.width || !canvasSize.height) return;
@@ -523,7 +497,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       await exportAsWebm({
         width: canvasSize.width,
         height: canvasSize.height,
-        backgroundColor: gridRingsBg ? 'rgba(248, 248, 252, 0.94)' : '#0a0a0a',
+        backgroundColor,
         fps: state.timeline.clip.fps,
         scale: 1,
         timeline: state.timeline,
@@ -539,9 +513,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       alert(`Video export failed: ${message}`);
     }
   }, [
+    backgroundColor,
     canvasSize.height,
     canvasSize.width,
-    gridRingsBg,
     state.activePins,
     state.scene,
     state.stretchEnabled,
@@ -897,14 +871,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     };
   }, []);
 
-  useEffect(() => {
-    if (!gridRingsBg) {
-      setGridOverlayTransform(null);
-      return;
-    }
-    if (!canvasSize.width || !canvasSize.height) return;
+  const gridOverlayTransform = useMemo(() => {
+    if (!canvasSize.width || !canvasSize.height) return null;
 
-    const bounds = gridRingsBg.vitruvian.plot.bounds;
     const scale = 20;
     const centerX = canvasSize.width / 2;
     const centerY = canvasSize.height / 2;
@@ -930,25 +899,26 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     const characterCenterX = (headX + anklesAvgX) / 2;
     const characterCenterY = (crownY + groundY) / 2;
 
-    // Keep the full rings circle inside the viewing window.
-    const maxRingR = Math.max(...gridRingsBg.vitruvian.plot.circles.map(c => c.r), 0.55);
+    // Keep the outermost reach ring inside the view (if we have ring metadata).
+    const maxRingR = Math.max(...(gridRingsBgData?.vitruvian.plot.circles ?? []).map((c) => c.r), 0.55);
     const fitRingsPxPerUnit = maxRingR > 0 ? (vmin / 2) / maxRingR : 0;
     const calibratedPxPerUnit = figureHeightPx; // grid totalHeight is 1
-    const pxPerUnit = Math.min(calibratedPxPerUnit, fitRingsPxPerUnit);
+    const pxPerUnit =
+      fitRingsPxPerUnit > 0 ? Math.min(calibratedPxPerUnit, fitRingsPxPerUnit) : calibratedPxPerUnit;
 
     const headLenUnits = 0.125;
     const headLenPx = pxPerUnit * headLenUnits;
     const fingerLenPx = headLenPx / 8;
 
-    setGridOverlayTransform({
+    return {
       characterCenterX,
       characterCenterY,
       pxPerUnit,
       headLenPx,
       fingerLenPx,
       vmin,
-    });
-  }, [gridRingsBg, canvasSize.width, canvasSize.height]);
+    };
+  }, [canvasSize.height, canvasSize.width, gridRingsBgData]);
 
   // Animation Loop: Exponential Decay for Smooth Motion
   useEffect(() => {
@@ -962,8 +932,12 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
 
         const drag = dragTargetRef.current;
         const physicsActive = shouldRunPosePhysics(prev) && (Boolean(drag) || prev.activePins.length > 0);
+        
+        // Exclude navel and collar from physics when they're being dragged to prevent tension/jitter
+        const navelIsDragged = drag?.id === 'navel';
+        const collarIsDragged = drag?.id === 'collar';
 
-        if (physicsActive) {
+        if (physicsActive && !navelIsDragged && !collarIsDragged) {
           const drag = dragTargetRef.current;
           const pinTargets = pinTargetsRef.current;
           const activePinTargets: Record<string, Point> = {};
@@ -980,12 +954,14 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
             options: {
               dt,
               iterations: 16,
-              damping: 0.03,
+              damping: 0.12,
               wireCompliance: 0.0015,
               rigidity: prev.rigidity,
               hardStop: prev.hardStop,
               autoBend: prev.bendEnabled,
               hingeSigns: hingeSignsRef.current,
+              physicsMode: prev.physicsMode,
+              stretchEnabled: prev.stretchEnabled,
             },
           });
           hingeSignsRef.current = result.hingeSigns;
@@ -1116,7 +1092,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     setSelectedJointId(id);
     historyCtrlRef.current.beginAction(`drag:${id}`, state);
     draggingIdLiveRef.current = id;
-    if (shouldRunPosePhysics(state)) {
+    
+    // Exclude navel and collar from physics when they start being dragged
+    if (shouldRunPosePhysics(state) && id !== 'navel' && id !== 'collar') {
       dragTargetRef.current = { id, target: getWorldPosition(id, state.joints, INITIAL_JOINTS, 'preview') };
     }
     pinWorldRef.current = state.activePins.reduce<Record<string, Point>>((acc, pinId) => {
@@ -1204,7 +1182,8 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
         const mouseX = mouseWorld.x;
         const mouseY = mouseWorld.y;
 
-        if (shouldRunPosePhysics(state)) {
+        // Exclude navel and collar from physics drag updates
+        if (shouldRunPosePhysics(state) && draggingId !== 'navel' && draggingId !== 'collar') {
           dragTargetRef.current = { id: draggingId, target: { x: mouseX, y: mouseY } };
           return;
         }
@@ -1239,10 +1218,17 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       setMaskDragging(null);
       setMaskEditArmed(false);
     }
-    maskDraggingLiveRef.current = false;
+
+    // Clear navel and collar from physics drag target specifically
+    if (draggingId === 'navel' || draggingId === 'collar') {
+      dragTargetRef.current = null;
+    }
+
     draggingIdLiveRef.current = null;
     pinWorldRef.current = null;
-    dragTargetRef.current = null;
+    if (draggingId !== 'navel' && draggingId !== 'collar') {
+      dragTargetRef.current = null;
+    }
     setDraggingId(null);
     setState((prev) => {
       const changed = historyCtrlRef.current.commitAction(prev);
@@ -1468,6 +1454,91 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
               style={{ opacity }}
             />
           );
+        case 'wireframe':
+          return (
+            <line
+              x1={x1} y1={y1} x2={x2} y2={y2}
+              stroke="#00ff00"
+              strokeWidth="0.5"
+              style={{ opacity: 0.6 }}
+            />
+          );
+        case 'nosferatu':
+          const isNosferatuMode = state.viewMode === 'nosferatu';
+          const nosferatuShape = conn.shape || 'standard';
+          
+          // Render Nosferatu-specific shapes
+          if (isNosferatuMode) {
+            switch (nosferatuShape) {
+              case 'muscle':
+                return (
+                  <path
+                    d={`
+                      M 0,0
+                      L ${len}, 0
+                      L ${len}, 2
+                      L 0, 2
+                      Z
+                    `}
+                    fill="#ffffff"
+                    transform={`translate(${x1}, ${y1}) rotate(${angle})`}
+                    style={{ opacity: 0.9 }}
+                  />
+                );
+              case 'tapered':
+                return (
+                  <path
+                    d={`
+                      M 0,-2
+                      L ${len}, -0.5
+                      L ${len}, 0.5
+                      L 0, 2
+                      Z
+                    `}
+                    fill="#ffffff"
+                    transform={`translate(${x1}, ${y1}) rotate(${angle})`}
+                    style={{ opacity: 0.9 }}
+                  />
+                );
+              case 'cylinder':
+                return (
+                  <rect
+                    x="0" y="-2" width={len} height="4"
+                    fill="#ffffff"
+                    transform={`translate(${x1}, ${y1}) rotate(${angle})`}
+                    style={{ opacity: 0.9 }}
+                  />
+                );
+              case 'wireframe':
+                return (
+                  <line
+                    x1={x1} y1={y1} x2={x2} y2={y2}
+                    stroke="#ffffff"
+                    strokeWidth="1"
+                    style={{ opacity: 0.7 }}
+                  />
+                );
+              default:
+                return (
+                  <line
+                    x1={x1} y1={y1} x2={x2} y2={y2}
+                    stroke="#ffffff"
+                    strokeWidth="2"
+                    style={{ opacity: 0.9 }}
+                  />
+                );
+            }
+          }
+          
+          // Fallback to normal rendering
+          return (
+            <line
+              x1={x1} y1={y1} x2={x2} y2={y2}
+              stroke={strokeColor}
+              strokeWidth={strokeWidth}
+              style={{ opacity }}
+            />
+          );
         case 'standard':
         default:
           return (
@@ -1504,6 +1575,16 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     const pos = getWorldPosition(id, state.joints, INITIAL_JOINTS);
     const isRoot = !joint.parent;
     const isSelected = selectedJointId === id;
+    
+    // Convert sacrum and ribs to x markers instead of joints
+    const isSacrum = id === 'sacrum';
+    const isRib = id.includes('rib');
+    
+    // Don't render sacrum as a joint anymore - it's now an x marker
+    if (isSacrum) return null;
+    
+    // Don't render ribs as joints anymore - they're now x markers
+    if (isRib) return null;
 
     const scale = 20;
     const centerX = canvasSize.width / 2;
@@ -1516,21 +1597,13 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
 
     const isNipple = id.includes('nipple');
 
-    if (isNipple) {
-      const size = 4;
-      return (
-        <g key={`joint-${id}`} className="cursor-grab active:cursor-grabbing" onMouseDown={handleMouseDown(id)}>
-          <line x1={x - size} y1={y - size} x2={x + size} y2={y + size} stroke="#666" strokeWidth="1.5" />
-          <line x1={x + size} y1={y - size} x2={x - size} y2={y + size} stroke="#666" strokeWidth="1.5" />
-        </g>
-      );
-    }
+    if (isNipple) return null;
 
     return (
       <circle
         key={`joint-${id}`}
         cx={x} cy={y} r={isRoot ? 6 : (draggingId === id ? 6 : 4)}
-        fill={isRoot ? "white" : (state.activePins.includes(id) ? "#ff0066" : "var(--accent)")}
+        fill={isRoot ? "white" : (state.activePins.includes(id) ? "#ff8800" : "var(--accent)")}
         stroke={isSelected ? 'rgba(255, 255, 255, 0.9)' : 'var(--bg)'}
         strokeWidth={isSelected ? 3 : 2}
         className="cursor-grab active:cursor-grabbing"
@@ -1539,13 +1612,26 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
     );
   };
 
-  const hasSceneImages =
-    Boolean(state.scene.background.src) ||
-    Boolean(state.scene.foreground.src) ||
-    Boolean(state.scene.headMask?.src) ||
-    Object.values(state.scene.jointMasks).some((m) => Boolean(m?.src));
+  const renderXMarker = (id: string, color: string = "#ff8800") => {
+    const pos = getWorldPosition(id, state.joints, INITIAL_JOINTS);
+    const scale = 20;
+    const centerX = canvasSize.width / 2;
+    const centerY = canvasSize.height / 2;
+    const x = pos.x * scale + centerX;
+    const y = pos.y * scale + centerY;
 
-  const showEditorGrid = Boolean(gridRingsBg) || hasSceneImages;
+    if (isNaN(x) || isNaN(y)) return null;
+
+    const size = 8;
+    return (
+      <g key={`x-marker-${id}`}>
+        <line x1={x - size} y1={y - size} x2={x + size} y2={y + size} stroke={color} strokeWidth="2" />
+        <line x1={x + size} y1={y - size} x2={x - size} y2={y + size} stroke={color} strokeWidth="2" />
+        <line x1={x - size} y1={y + size} x2={x + size} y2={y - size} stroke={color} strokeWidth="2" />
+        <line x1={x - size} y1={y + size} x2={x + size} y2={y - size} stroke={color} strokeWidth="2" />
+      </g>
+    );
+  };
 
     const jointMasksLayer = (() => {
       if (!canvasSize.width || !canvasSize.height) return null;
@@ -1564,38 +1650,76 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
         if (!(jointId in state.joints)) return null;
 
         const jointPos = getWorldPosition(jointId, state.joints, INITIAL_JOINTS);
-        const jointX = jointPos.x * pxPerUnit + centerX;
-        const jointY = jointPos.y * pxPerUnit + centerY;
-        if (isNaN(jointX) || isNaN(jointY)) return null;
+        const relatedIds = (mask.relatedJoints || []).filter((id) => id !== jointId && id in state.joints);
 
-        // Joint masks scale is relative to head length, which is already in engine units
-        const size = headLenPx * Math.max(0.01, mask.scale);
+        const relatedCentroid = (() => {
+          if (!relatedIds.length) return null;
+          let sx = 0;
+          let sy = 0;
+          for (const id of relatedIds) {
+            const p = getWorldPosition(id, state.joints, INITIAL_JOINTS);
+            sx += p.x;
+            sy += p.y;
+          }
+          return { x: sx / relatedIds.length, y: sy / relatedIds.length };
+        })();
+
+        const anchorUnits =
+          relatedCentroid ? { x: (jointPos.x + relatedCentroid.x) / 2, y: (jointPos.y + relatedCentroid.y) / 2 } : jointPos;
+
+        const anchorXUnits = anchorUnits.x * pxPerUnit + centerX;
+        const anchorYUnits = anchorUnits.y * pxPerUnit + centerY;
+        if (isNaN(anchorXUnits) || isNaN(anchorYUnits)) return null;
         
         // Calculate orientation based on bone vector from parent
         const joint = state.joints[jointId];
         const parentId = joint.parent;
-        let dx = 0, dy = -1; // Default upward (head direction)
-        if (parentId && state.joints[parentId]) {
-          const pPos = getWorldPosition(parentId, state.joints, INITIAL_JOINTS);
-          dx = jointPos.x - pPos.x;
-          dy = jointPos.y - pPos.y;
+        let pPos = { x: jointPos.x, y: jointPos.y - 1 }; // Default upward (head direction)
+        if (relatedCentroid) {
+          pPos = relatedCentroid;
+        } else if (parentId && state.joints[parentId]) {
+          pPos = getWorldPosition(parentId, state.joints, INITIAL_JOINTS);
         }
+        const dx = jointPos.x - pPos.x;
+        const dy = jointPos.y - pPos.y;
+        const boneLenPx = Math.max(1, Math.hypot(dx, dy) * pxPerUnit);
 
         const baseAngle = (Math.atan2(dy, dx) * (180 / Math.PI)) + 90;
-        const finalAngle = baseAngle + (mask.rotation || 0);
+        const mode = mask.mode || 'cutout';
+        const finalAngle = (mode === 'roto' ? 0 : baseAngle) + (mask.rotation || 0);
+
+        // "Thickness" stays head-relative; "length" (rubberhose) follows the bone.
+        const thicknessPx = headLenPx * Math.max(0.01, mask.scale);
+        let width = thicknessPx;
+        let height = thicknessPx;
+        let anchorWorldX = anchorXUnits;
+        let anchorWorldY = anchorYUnits;
+
+        if (mode === 'rubberhose') {
+          const midX = (jointPos.x + pPos.x) / 2;
+          const midY = (jointPos.y + pPos.y) / 2;
+          anchorWorldX = midX * pxPerUnit + centerX;
+          anchorWorldY = midY * pxPerUnit + centerY;
+          height = Math.max(1, boneLenPx * Math.max(0.05, mask.lengthScale || 1));
+          if (mask.volumePreserve) {
+            width = clamp((thicknessPx * thicknessPx) / height, thicknessPx * 0.15, thicknessPx * 4);
+          } else {
+            width = thicknessPx;
+          }
+        }
 
         return (
           <image
             key={`joint-mask:${jointId}`}
             href={mask.src}
-            x={jointX + (mask.offsetX / state.viewScale) - (mask.anchorX * size)}
-            y={jointY + (mask.offsetY / state.viewScale) - (mask.anchorY * size)}
-            width={size}
-            height={size}
+            x={anchorWorldX + (mask.offsetX / state.viewScale) - (mask.anchorX * width)}
+            y={anchorWorldY + (mask.offsetY / state.viewScale) - (mask.anchorY * height)}
+            width={width}
+            height={height}
             opacity={mask.opacity}
             onMouseDown={handleMaskMouseDown(jointId)}
             style={{
-              transformOrigin: `${jointX + (mask.offsetX / state.viewScale)}px ${jointY + (mask.offsetY / state.viewScale)}px`,
+              transformOrigin: `${anchorWorldX + (mask.offsetX / state.viewScale)}px ${anchorWorldY + (mask.offsetY / state.viewScale)}px`,
               transform: `rotate(${finalAngle}deg)`,
               pointerEvents: maskEditArmed ? 'auto' : 'none',
               cursor: maskEditArmed ? 'grab' : 'default',
@@ -1605,7 +1729,76 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
       });
     })();
 
-  const jointsLayer = state.showJoints ? Object.keys(state.joints).map(renderJoint) : null;
+    const headMaskLayer = (() => {
+      if (!canvasSize.width || !canvasSize.height) return null;
+      if (!state.scene.headMask?.src || !state.scene.headMask.visible) return null;
+
+      const pxPerUnit = 20;
+      const centerX = canvasSize.width / 2;
+      const centerY = canvasSize.height / 2;
+      
+      // Get head position and orientation
+      const headPos = getWorldPosition('head', state.joints, INITIAL_JOINTS);
+      const neckBasePos = getWorldPosition('neck_base', state.joints, INITIAL_JOINTS);
+      const headX = headPos.x * pxPerUnit + centerX;
+      const headY = headPos.y * pxPerUnit + centerY;
+      
+      if (isNaN(headX) || isNaN(headY)) return null;
+
+      // Calculate head size based on head length
+      const headLenUnits = Math.hypot(headPos.x - neckBasePos.x, headPos.y - neckBasePos.y);
+      const headLenPx = Math.max(1, headLenUnits * pxPerUnit);
+      const size = headLenPx * Math.max(0.01, state.scene.headMask.scale);
+
+      // Calculate head rotation based on neck-to-head vector
+      const dx = headPos.x - neckBasePos.x;
+      const dy = headPos.y - neckBasePos.y;
+      const baseAngle = (Math.atan2(dy, dx) * (180 / Math.PI)) + 90;
+      const mode = state.scene.headMask.mode || 'cutout';
+      const finalAngle = (mode === 'roto' ? 0 : baseAngle) + (state.scene.headMask.rotation || 0);
+
+      const thicknessPx = headLenPx * Math.max(0.01, state.scene.headMask.scale);
+      let width = thicknessPx;
+      let height = thicknessPx;
+      let anchorWorldX = headX;
+      let anchorWorldY = headY;
+      if (mode === 'rubberhose') {
+        const boneLenPx = Math.max(1, Math.hypot(dx, dy) * pxPerUnit);
+        anchorWorldX = ((headPos.x + neckBasePos.x) / 2) * pxPerUnit + centerX;
+        anchorWorldY = ((headPos.y + neckBasePos.y) / 2) * pxPerUnit + centerY;
+        height = Math.max(1, boneLenPx * Math.max(0.05, state.scene.headMask.lengthScale || 1));
+        if (state.scene.headMask.volumePreserve) {
+          width = clamp((thicknessPx * thicknessPx) / height, thicknessPx * 0.15, thicknessPx * 4);
+        }
+      }
+
+      return (
+        <image
+          key="head-mask"
+          href={state.scene.headMask.src}
+          x={anchorWorldX + (state.scene.headMask.offsetX / state.viewScale) - (state.scene.headMask.anchorX * width)}
+          y={anchorWorldY + (state.scene.headMask.offsetY / state.viewScale) - (state.scene.headMask.anchorY * height)}
+          width={width}
+          height={height}
+          opacity={state.scene.headMask.opacity}
+          style={{
+            transformOrigin: `${anchorWorldX + (state.scene.headMask.offsetX / state.viewScale)}px ${anchorWorldY + (state.scene.headMask.offsetY / state.viewScale)}px`,
+            transform: `rotate(${finalAngle}deg)`,
+            pointerEvents: 'none',
+          }}
+        />
+      );
+    })();
+
+  const jointsLayer = state.showJoints ? (() => {
+  const regularJoints = Object.keys(state.joints)
+    .filter(id => id !== 'sacrum' && !id.includes('rib'))
+    .map(renderJoint);
+  
+  const xMarkers = [].map(id => renderXMarker(id, "#ff8800"));
+  
+  return [...regularJoints, ...xMarkers];
+})() : null;
 
   return (
     <div
@@ -1680,6 +1873,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                     { kind: 'joint_masks' as const, label: 'Joint Masks' },
                     { kind: 'console' as const, label: 'Console' },
                     { kind: 'camera' as const, label: 'Camera' },
+                  { kind: 'procgen' as const, label: 'Procedural' },
                   ] as const
                 ).map(({ kind, label }) => (
                   <button
@@ -1712,6 +1906,23 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
               <div className="flex items-center gap-2 mb-4 text-[#666]">
                 <Settings2 size={14} />
                 <h2 className="text-[10px] font-bold uppercase tracking-widest">Rigidity & Control</h2>
+                <HelpTip
+                  text={
+                    <>
+                      <div className="font-bold mb-1">Rigidity presets</div>
+                      <div className="text-[#ddd]">
+                        Cardboard is stiff and crisp. Realistic is a balanced hybrid. Rubberhose makes wires and elastic
+                        links looser.
+                      </div>
+                      <div className="mt-2 text-[#ddd]">
+                        <span className="font-bold">Elasticity</span> lets connections marked as <span className="font-mono">stretch</span> keep their stretched length (see the Bone Dynamics widget).
+                      </div>
+                      <div className="mt-2 text-[#ddd]">
+                        <span className="font-bold">Auto-Bend</span> adds a soft rest-angle bias; <span className="font-bold">Hard Stop</span> clamps hinge limits.
+                      </div>
+                    </>
+                  }
+                />
               </div>
               <div className="mb-4">
                 <select
@@ -2101,22 +2312,30 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                   <input
                     id="bg-upload"
                     type="file"
-                    accept="image/*"
+                    accept="image/*,video/*"
                     className="hidden"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
+                      const isVideo = file.type.startsWith('video/');
                       const url = URL.createObjectURL(file);
                       setStateWithHistory('upload_background', (prev) => ({
                         ...prev,
                         scene: {
                           ...prev.scene,
-                          background: { ...prev.scene.background, src: url, visible: true }
+                          background: {
+                            ...prev.scene.background,
+                            src: url,
+                            visible: true,
+                            mediaType: isVideo ? 'video' : 'image',
+                            videoStart: 0,
+                            videoRate: 1,
+                          },
                         }
                       }));
                       
-                      // Cache the image for persistence
-                      await cacheImageFromUrl(url, 'background');
+                      // Cache images for persistence (videos are typically too large for localStorage).
+                      if (!isVideo) await cacheImageFromUrl(url, 'background');
                     }}
                   />
                 </div>
@@ -2247,14 +2466,64 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                     >
                       <option value="contain">Contain</option>
                       <option value="cover">Cover</option>
-                      <option value="fill">Fill</option>
-                      <option value="none">None</option>
-                    </select>
-                    
-                    <button
-                      onClick={() =>
-                        setStateWithHistory('clear_background', (prev) => ({
-                          ...prev,
+	                      <option value="fill">Fill</option>
+	                      <option value="none">None</option>
+	                    </select>
+
+	                    {state.scene.background.mediaType === 'video' && (
+	                      <div className="space-y-2 p-2 rounded-md bg-white/5 border border-white/10">
+	                        <div className="text-[9px] font-bold uppercase tracking-widest text-[#777]">Video</div>
+	                        <div className="grid grid-cols-2 gap-2">
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Start (s)</label>
+	                            <input
+	                              type="number"
+	                              min={0}
+	                              step={0.1}
+	                              value={state.scene.background.videoStart}
+	                              onChange={(e) =>
+	                                setStateWithHistory('background_video_start', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    background: { ...prev.scene.background, videoStart: parseFloat(e.target.value) || 0 },
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Rate</label>
+	                            <input
+	                              type="number"
+	                              min={0.05}
+	                              max={4}
+	                              step={0.05}
+	                              value={state.scene.background.videoRate}
+	                              onChange={(e) =>
+	                                setStateWithHistory('background_video_rate', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    background: { ...prev.scene.background, videoRate: parseFloat(e.target.value) || 1 },
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                        </div>
+	                        <div className="text-[9px] text-[#666]">
+	                          PNG/SVG exports don&apos;t embed videos yet (use WebM export).
+	                        </div>
+	                      </div>
+	                    )}
+	                    
+	                    <button
+	                      onClick={() =>
+	                        setStateWithHistory('clear_background', (prev) => ({
+	                          ...prev,
                           scene: {
                             ...prev.scene,
                             background: { ...prev.scene.background, src: null, visible: false }
@@ -2282,22 +2551,30 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                           <input
                             id="fg-upload"
                             type="file"
-                            accept="image/*"
+                            accept="image/*,video/*"
                             className="hidden"
                             onChange={async (e) => {
                               const file = e.target.files?.[0];
                               if (!file) return;
+                              const isVideo = file.type.startsWith('video/');
                               const url = URL.createObjectURL(file);
                               setStateWithHistory('upload_foreground', (prev) => ({
                                 ...prev,
                                 scene: {
                                   ...prev.scene,
-                                  foreground: { ...prev.scene.foreground, src: url, visible: true }
+                                  foreground: {
+                                    ...prev.scene.foreground,
+                                    src: url,
+                                    visible: true,
+                                    mediaType: isVideo ? 'video' : 'image',
+                                    videoStart: 0,
+                                    videoRate: 1,
+                                  },
                                 }
                               }));
                               
-                              // Cache the image for persistence
-                              await cacheImageFromUrl(url, 'foreground');
+                              // Cache images for persistence (videos are typically too large for localStorage).
+                              if (!isVideo) await cacheImageFromUrl(url, 'foreground');
                             }}
                           />
                         </div>
@@ -2428,14 +2705,64 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                     >
                       <option value="contain">Contain</option>
                       <option value="cover">Cover</option>
-                      <option value="fill">Fill</option>
-                      <option value="none">None</option>
-                    </select>
-                    
-                    <button
-                      onClick={() =>
-                        setStateWithHistory('clear_foreground', (prev) => ({
-                          ...prev,
+	                      <option value="fill">Fill</option>
+	                      <option value="none">None</option>
+	                    </select>
+
+	                    {state.scene.foreground.mediaType === 'video' && (
+	                      <div className="space-y-2 p-2 rounded-md bg-white/5 border border-white/10">
+	                        <div className="text-[9px] font-bold uppercase tracking-widest text-[#777]">Video</div>
+	                        <div className="grid grid-cols-2 gap-2">
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Start (s)</label>
+	                            <input
+	                              type="number"
+	                              min={0}
+	                              step={0.1}
+	                              value={state.scene.foreground.videoStart}
+	                              onChange={(e) =>
+	                                setStateWithHistory('foreground_video_start', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    foreground: { ...prev.scene.foreground, videoStart: parseFloat(e.target.value) || 0 },
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Rate</label>
+	                            <input
+	                              type="number"
+	                              min={0.05}
+	                              max={4}
+	                              step={0.05}
+	                              value={state.scene.foreground.videoRate}
+	                              onChange={(e) =>
+	                                setStateWithHistory('foreground_video_rate', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    foreground: { ...prev.scene.foreground, videoRate: parseFloat(e.target.value) || 1 },
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                        </div>
+	                        <div className="text-[9px] text-[#666]">
+	                          PNG/SVG exports don&apos;t embed videos yet (use WebM export).
+	                        </div>
+	                      </div>
+	                    )}
+	                    
+	                    <button
+	                      onClick={() =>
+	                        setStateWithHistory('clear_foreground', (prev) => ({
+	                          ...prev,
                           scene: {
                             ...prev.scene,
                             foreground: { ...prev.scene.foreground, src: null, visible: false }
@@ -2446,7 +2773,560 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                     >
                       Clear
                     </button>
+	                  </div>
+	                )}
+	              </div>
+
+	              {/* Titles / Intertitles */}
+	              <div className="mb-4">
+	                <div className="flex items-center justify-between mb-2">
+	                  <span className="text-[10px] font-bold uppercase tracking-widest text-[#666]">Titles</span>
+	                  <div className="flex gap-2">
+	                    <button
+	                      type="button"
+	                      onClick={() => {
+	                        const frameCount = Math.max(2, Math.floor(state.timeline.clip.frameCount));
+	                        const startFrame = state.timeline.enabled ? timelineFrame : 0;
+	                        const endFrame = clamp(startFrame + 24, startFrame, frameCount - 1);
+	                        const id = `overlay_${Date.now()}`;
+	                        setStateWithHistory('overlay_add_title', (prev) => ({
+	                          ...prev,
+	                          scene: {
+	                            ...prev.scene,
+	                            textOverlays: [
+	                              ...(prev.scene.textOverlays || []),
+	                              {
+	                                id,
+	                                kind: 'title',
+	                                text: 'TITLE',
+	                                visible: true,
+	                                startFrame,
+	                                endFrame,
+	                                fontSize: 32,
+	                                color: '#ffffff',
+	                                align: 'center',
+	                              },
+	                            ],
+	                          },
+	                        }));
+	                      }}
+	                      className="px-2 py-1 bg-[#222] hover:bg-[#333] rounded text-[10px] transition-colors"
+	                    >
+	                      + Title
+	                    </button>
+	                    <button
+	                      type="button"
+	                      onClick={() => {
+	                        const frameCount = Math.max(2, Math.floor(state.timeline.clip.frameCount));
+	                        const startFrame = state.timeline.enabled ? timelineFrame : 0;
+	                        const endFrame = clamp(startFrame + 24, startFrame, frameCount - 1);
+	                        const id = `overlay_${Date.now()}`;
+	                        setStateWithHistory('overlay_add_intertitle', (prev) => ({
+	                          ...prev,
+	                          scene: {
+	                            ...prev.scene,
+	                            textOverlays: [
+	                              ...(prev.scene.textOverlays || []),
+	                              {
+	                                id,
+	                                kind: 'intertitle',
+	                                text: 'INTERTITLE',
+	                                visible: true,
+	                                startFrame,
+	                                endFrame,
+	                                fontSize: 48,
+	                                color: '#ffffff',
+	                                align: 'center',
+	                              },
+	                            ],
+	                          },
+	                        }));
+	                      }}
+	                      className="px-2 py-1 bg-[#222] hover:bg-[#333] rounded text-[10px] transition-colors"
+	                    >
+	                      + Intertitle
+	                    </button>
+	                  </div>
+	                </div>
+
+	                {(state.scene.textOverlays?.length ?? 0) === 0 ? (
+	                  <div className="text-[10px] text-[#444]">No overlays yet.</div>
+	                ) : (
+	                  <div className="space-y-2">
+	                    {(state.scene.textOverlays || []).map((o) => (
+	                      <div key={o.id} className="p-2 rounded-md bg-white/5 border border-white/10 space-y-2">
+	                        <div className="flex items-center justify-between gap-2">
+	                          <div className="flex items-center gap-2">
+	                            <input
+	                              type="checkbox"
+	                              checked={o.visible}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_toggle', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, visible: e.target.checked } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="rounded"
+	                            />
+	                            <span className="text-[10px] font-bold uppercase tracking-widest text-[#666]">
+	                              {o.kind === 'intertitle' ? 'Intertitle' : 'Title'}
+	                            </span>
+	                          </div>
+	                          <button
+	                            type="button"
+	                            onClick={() =>
+	                              setStateWithHistory('overlay_delete', (prev) => ({
+	                                ...prev,
+	                                scene: {
+	                                  ...prev.scene,
+	                                  textOverlays: (prev.scene.textOverlays || []).filter((x) => x.id !== o.id),
+	                                },
+	                              }))
+	                            }
+	                            className="px-2 py-1 bg-[#331111] hover:bg-[#551111] rounded text-[10px] transition-colors"
+	                          >
+	                            Delete
+	                          </button>
+	                        </div>
+
+	                        <input
+	                          value={o.text}
+	                          onChange={(e) =>
+	                            setStateWithHistory('overlay_text', (prev) => ({
+	                              ...prev,
+	                              scene: {
+	                                ...prev.scene,
+	                                textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                  x.id === o.id ? { ...x, text: e.target.value } : x,
+	                                ),
+	                              },
+	                            }))
+	                          }
+	                          className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                        />
+
+	                        <div className="grid grid-cols-2 gap-2">
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Start</label>
+	                            <input
+	                              type="number"
+	                              min={0}
+	                              max={Math.max(0, state.timeline.clip.frameCount - 1)}
+	                              value={o.startFrame}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_start', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, startFrame: parseInt(e.target.value || '0', 10) || 0 } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">End</label>
+	                            <input
+	                              type="number"
+	                              min={0}
+	                              max={Math.max(0, state.timeline.clip.frameCount - 1)}
+	                              value={o.endFrame}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_end', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, endFrame: parseInt(e.target.value || '0', 10) || 0 } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                        </div>
+
+	                        <div className="grid grid-cols-3 gap-2 items-end">
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Size</label>
+	                            <input
+	                              type="number"
+	                              min={8}
+	                              max={160}
+	                              value={o.fontSize}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_font_size', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, fontSize: parseInt(e.target.value || '0', 10) || 32 } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            />
+	                          </div>
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Align</label>
+	                            <select
+	                              value={o.align}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_align', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, align: e.target.value as any } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                            >
+	                              <option value="left">Left</option>
+	                              <option value="center">Center</option>
+	                              <option value="right">Right</option>
+	                            </select>
+	                          </div>
+	                          <div>
+	                            <label className="text-[10px] text-[#666]">Color</label>
+	                            <input
+	                              type="color"
+	                              value={o.color}
+	                              onChange={(e) =>
+	                                setStateWithHistory('overlay_color', (prev) => ({
+	                                  ...prev,
+	                                  scene: {
+	                                    ...prev.scene,
+	                                    textOverlays: (prev.scene.textOverlays || []).map((x) =>
+	                                      x.id === o.id ? { ...x, color: e.target.value } : x,
+	                                    ),
+	                                  },
+	                                }))
+	                              }
+	                              className="w-full h-8 bg-[#222] border border-[#333] rounded cursor-pointer"
+	                            />
+	                          </div>
+	                        </div>
+	                      </div>
+	                    ))}
+	                  </div>
+	                )}
+	              </div>
+
+	              {/* Head Mask */}
+	              <div className="mb-4">
+	                <div className="flex items-center justify-between mb-2">
+	                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-[#666]">Head Mask</span>
+                    <HelpTip
+                      text={
+                        <>
+                          <div className="font-bold mb-1">Head mask</div>
+                          <div className="text-[#ddd]">
+                            Works like a joint mask, but anchored to the head. Use <span className="font-bold">Roto</span> when you want manual rotation (rotoscope-style tracking).
+                          </div>
+                        </>
+                      }
+                    />
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => maskUploadInputRef.current?.click()}
+                    className="px-2 py-1 bg-[#222] hover:bg-[#333] rounded text-[10px] transition-colors"
+                  >
+                    Upload
+                  </button>
+                </div>
+
+                <input
+                  ref={maskUploadInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    await uploadMaskFile(file);
+                  }}
+                />
+
+                {state.scene.headMask.src ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-2 text-[10px]">
+                        <input
+                          type="checkbox"
+                          checked={state.scene.headMask.visible}
+                          onChange={(e) =>
+                            setStateWithHistory('head_mask_visible', (prev) => ({
+                              ...prev,
+                              scene: {
+                                ...prev.scene,
+                                headMask: { ...prev.scene.headMask, visible: e.target.checked },
+                              },
+                            }))
+                          }
+                          className="rounded"
+                        />
+                        Visible
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStateWithHistory('head_mask_clear', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, src: null, visible: false },
+                            },
+                          }))
+                        }
+                        className="px-2 py-1 bg-[#333] hover:bg-[#444] rounded text-[10px] transition-colors"
+                      >
+                        Clear
+                      </button>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px]">
+                        <span>Opacity</span>
+                        <span>{(state.scene.headMask.opacity * 100).toFixed(0)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        value={state.scene.headMask.opacity}
+                        onChange={(e) =>
+                          setStateWithHistory('head_mask_opacity', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, opacity: parseFloat(e.target.value) },
+                            },
+                          }))
+                        }
+                        className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px]">
+                        <span>Scale</span>
+                        <span>{state.scene.headMask.scale.toFixed(2)}×</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.01"
+                        max="20"
+                        step="0.01"
+                        value={state.scene.headMask.scale}
+                        onChange={(e) =>
+                          setStateWithHistory('head_mask_scale', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, scale: parseFloat(e.target.value) },
+                            },
+                          }))
+                        }
+                        className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[10px]">
+                        <span>Mode</span>
+                        <span className="text-[#666]">{(state.scene.headMask.mode || 'cutout').toUpperCase()}</span>
+                      </div>
+                      <select
+                        value={state.scene.headMask.mode || 'cutout'}
+                        onChange={(e) =>
+                          setStateWithHistory('head_mask_mode', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, mode: e.target.value as any },
+                            },
+                          }))
+                        }
+                        className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+                      >
+                        <option value="cutout">Cutout (Rigid)</option>
+                        <option value="rubberhose">Rubberhose (Stretch)</option>
+                        <option value="roto">Roto (Manual Rotation)</option>
+                      </select>
+                    </div>
+
+                    {(state.scene.headMask.mode || 'cutout') === 'rubberhose' && (
+                      <>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[10px]">
+                            <span>Length Scale</span>
+                            <span className="text-[#666]">{(state.scene.headMask.lengthScale || 1).toFixed(2)}×</span>
+                          </div>
+                          <input
+                            type="range"
+                            min="0.05"
+                            max="3"
+                            step="0.01"
+                            value={state.scene.headMask.lengthScale || 1}
+                            onChange={(e) =>
+                              setStateWithHistory('head_mask_length_scale', (prev) => ({
+                                ...prev,
+                                scene: {
+                                  ...prev.scene,
+                                  headMask: { ...prev.scene.headMask, lengthScale: parseFloat(e.target.value) },
+                                },
+                              }))
+                            }
+                            className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
+                          />
+                        </div>
+                        <label className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="text-[#666]">Volume Preserve</span>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(state.scene.headMask.volumePreserve)}
+                            onChange={(e) =>
+                              setStateWithHistory('head_mask_volume_preserve', (prev) => ({
+                                ...prev,
+                                scene: {
+                                  ...prev.scene,
+                                  headMask: { ...prev.scene.headMask, volumePreserve: e.target.checked },
+                                },
+                              }))
+                            }
+                            className="rounded accent-white"
+                          />
+                        </label>
+                      </>
+                    )}
+
+	                    <div className="space-y-1">
+	                      <div className="flex justify-between text-[10px]">
+	                        <span>Rotation</span>
+	                        <span>{state.scene.headMask.rotation.toFixed(0)}°</span>
+	                      </div>
+	                      <RotationWheelControl
+	                        value={state.scene.headMask.rotation}
+	                        min={-360}
+	                        max={360}
+	                        step={1}
+	                        onChange={(val) =>
+	                          setStateWithHistory('head_mask_rotation', (prev) => ({
+	                            ...prev,
+	                            scene: {
+	                              ...prev.scene,
+	                              headMask: { ...prev.scene.headMask, rotation: val },
+	                            },
+	                          }))
+	                        }
+	                        isDisabled={!state.scene.headMask.src}
+	                      />
+	                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] text-[#666]">Offset X</label>
+                        <input
+                          type="number"
+                          value={state.scene.headMask.offsetX}
+                          onChange={(e) =>
+                            setStateWithHistory('head_mask_offset_x', (prev) => ({
+                              ...prev,
+                              scene: {
+                                ...prev.scene,
+                                headMask: { ...prev.scene.headMask, offsetX: parseFloat(e.target.value) || 0 },
+                              },
+                            }))
+                          }
+                          className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-[#666]">Offset Y</label>
+                        <input
+                          type="number"
+                          value={state.scene.headMask.offsetY}
+                          onChange={(e) =>
+                            setStateWithHistory('head_mask_offset_y', (prev) => ({
+                              ...prev,
+                              scene: {
+                                ...prev.scene,
+                                headMask: { ...prev.scene.headMask, offsetY: parseFloat(e.target.value) || 0 },
+                              },
+                            }))
+                          }
+                          className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[9px] text-[#666]">
+                        <span>Anchor X (Pin)</span>
+                        <span>{Math.round(state.scene.headMask.anchorX * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={state.scene.headMask.anchorX}
+                        onChange={(e) =>
+                          setStateWithHistory('head_mask_anchor_x', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, anchorX: parseFloat(e.target.value) },
+                            },
+                          }))
+                        }
+                        className="w-full h-1 bg-[#222] rounded-lg appearance-none cursor-pointer accent-white"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[9px] text-[#666]">
+                        <span>Anchor Y (Pin)</span>
+                        <span>{Math.round(state.scene.headMask.anchorY * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={state.scene.headMask.anchorY}
+                        onChange={(e) =>
+                          setStateWithHistory('head_mask_anchor_y', (prev) => ({
+                            ...prev,
+                            scene: {
+                              ...prev.scene,
+                              headMask: { ...prev.scene.headMask, anchorY: parseFloat(e.target.value) },
+                            },
+                          }))
+                        }
+                        className="w-full h-1 bg-[#222] rounded-lg appearance-none cursor-pointer accent-white"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-[10px] text-[#444]">No head mask uploaded.</div>
                 )}
               </div>
 
@@ -2467,7 +3347,28 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                   return (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold uppercase tracking-widest text-[#666]">Joint Masks</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-widest text-[#666]">Joint Masks</span>
+                          <HelpTip
+                            text={
+                              <>
+                                <div className="font-bold mb-1">Mask modes</div>
+                                <div className="text-[#ddd]">
+                                  <span className="font-bold">Cutout</span>: rigid sticker that rotates with the bone.
+                                </div>
+                                <div className="text-[#ddd]">
+                                  <span className="font-bold">Rubberhose</span>: stretches along the parent bone (use Length Scale / Volume Preserve).
+                                </div>
+                                <div className="text-[#ddd]">
+                                  <span className="font-bold">Roto</span>: follows position but rotation is manual (no auto bone rotation).
+                                </div>
+                                <div className="mt-2 text-[#ddd]">
+                                  Tip: click <span className="font-bold">Place</span>, then drag the mask once to set offsets.
+                                </div>
+                              </>
+                            }
+                          />
+                        </div>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
@@ -2483,6 +3384,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                                     scale: 1,
                                     offsetX: 0,
                                     offsetY: 0,
+                                    relatedJoints: [],
                                   };
                                 }
                                 return {
@@ -2604,32 +3506,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                             />
                           </div>
 
-                          <div className="space-y-3">
-                            <div className="flex justify-between text-[10px]">
-                              <span className="text-[#666]">Rotation</span>
-                              <span>{(mask.rotation || 0).toFixed(0)}°</span>
-                            </div>
-                            <Slider
-                              min={-180}
-                              max={180}
-                              step={1}
-                              value={[mask.rotation || 0]}
-                              onValueChange={([val]) =>
-                                setStateWithHistory(`mask_rotation:${maskJointId}`, (prev) => ({
-                                  ...prev,
-                                  scene: {
-                                    ...prev.scene,
-                                    jointMasks: {
-                                      ...prev.scene.jointMasks,
-                                      [maskJointId]: { ...mask, rotation: val }
-                                    }
-                                  }
-                                }))
-                              }
-                            />
-                          </div>
-                        </div>
-                      )}
+	                          {/* Rotation wheel is available in the detailed controls below. */}
+	                        </div>
+	                      )}
 
                       <div className="flex gap-2">
                         <select
@@ -2743,6 +3622,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                                     scale: 1,
                                     offsetX: 0,
                                     offsetY: 0,
+                                    relatedJoints: [],
                                   },
                                 },
                               },
@@ -2810,30 +3690,171 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
 
                       <div className="space-y-1">
                         <div className="flex justify-between text-[10px]">
-                          <span>Rotation</span>
-                          <span>{mask.rotation.toFixed(0)}°</span>
+                          <span>Mode</span>
+                          <span className="text-[#666]">{(mask.mode || 'cutout').toUpperCase()}</span>
                         </div>
-                        <input
-                          type="range"
-                          min="-360"
-                          max="360"
-                          step="1"
-                          value={mask.rotation}
+                        <select
+                          value={mask.mode || 'cutout'}
                           onChange={(e) =>
-                            setStateWithHistory(`mask_rotation:${maskJointId}`, (prev) => ({
+                            setStateWithHistory(`mask_mode:${maskJointId}`, (prev) => ({
                               ...prev,
                               scene: {
                                 ...prev.scene,
                                 jointMasks: {
                                   ...prev.scene.jointMasks,
-                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], rotation: parseFloat(e.target.value) },
+                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], mode: e.target.value as any },
                                 },
                               },
                             }))
                           }
-                          className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
-                        />
+                          className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+                        >
+                          <option value="cutout">Cutout (Rigid)</option>
+                          <option value="rubberhose">Rubberhose (Stretch)</option>
+                          <option value="roto">Roto (Manual Rotation)</option>
+                        </select>
                       </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span>Relationship Joints</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStateWithHistory(`mask_related_joints_clear:${maskJointId}`, (prev) => ({
+                                ...prev,
+                                scene: {
+                                  ...prev.scene,
+                                  jointMasks: {
+                                    ...prev.scene.jointMasks,
+                                    [maskJointId]: { ...prev.scene.jointMasks[maskJointId], relatedJoints: [] },
+                                  },
+                                },
+                              }))
+                            }
+                            className="px-2 py-1 bg-[#222] hover:bg-[#333] rounded text-[10px] transition-colors"
+                            title="Clear relationship joints (use parent bone instead)"
+                          >
+                            Use Parent
+                          </button>
+                        </div>
+                        <select
+                          multiple
+                          value={(mask.relatedJoints || []).filter((id) => id !== maskJointId)}
+                          onChange={(e) => {
+                            const next = Array.from(e.target.selectedOptions)
+                              .map((o) => o.value)
+                              .filter((id) => id && id !== maskJointId);
+
+                            setStateWithHistory(`mask_related_joints:${maskJointId}`, (prev) => ({
+                              ...prev,
+                              scene: {
+                                ...prev.scene,
+                                jointMasks: {
+                                  ...prev.scene.jointMasks,
+                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], relatedJoints: next },
+                                },
+                              },
+                            }));
+                          }}
+                          className="w-full px-2 py-1 bg-[#222] rounded text-[10px] h-24"
+                        >
+                          {Object.keys(state.joints)
+                            .filter((id) => id !== maskJointId)
+                            .map((id) => (
+                              <option key={id} value={id}>
+                                {state.joints[id].label || id}
+                              </option>
+                            ))}
+                        </select>
+                        <div className="text-[9px] text-[#666]">
+                          Select one or more joints to drive placement/orientation. Empty uses the joint&apos;s parent bone.
+                        </div>
+                      </div>
+
+                      {(mask.mode || 'cutout') === 'rubberhose' && (
+                        <>
+                          <div className="space-y-1">
+                            <div className="flex justify-between text-[10px]">
+                              <span>Length Scale</span>
+                              <span className="text-[#666]">{(mask.lengthScale || 1).toFixed(2)}×</span>
+                            </div>
+                            <input
+                              type="range"
+                              min="0.05"
+                              max="3"
+                              step="0.01"
+                              value={mask.lengthScale || 1}
+                              onChange={(e) =>
+                                setStateWithHistory(`mask_length_scale:${maskJointId}`, (prev) => ({
+                                  ...prev,
+                                  scene: {
+                                    ...prev.scene,
+                                    jointMasks: {
+                                      ...prev.scene.jointMasks,
+                                      [maskJointId]: {
+                                        ...prev.scene.jointMasks[maskJointId],
+                                        lengthScale: parseFloat(e.target.value),
+                                      },
+                                    },
+                                  },
+                                }))
+                              }
+                              className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
+                            />
+                          </div>
+
+                          <label className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="text-[#666]">Volume Preserve</span>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(mask.volumePreserve)}
+                              onChange={(e) =>
+                                setStateWithHistory(`mask_volume_preserve:${maskJointId}`, (prev) => ({
+                                  ...prev,
+                                  scene: {
+                                    ...prev.scene,
+                                    jointMasks: {
+                                      ...prev.scene.jointMasks,
+                                      [maskJointId]: {
+                                        ...prev.scene.jointMasks[maskJointId],
+                                        volumePreserve: e.target.checked,
+                                      },
+                                    },
+                                  },
+                                }))
+                              }
+                              className="rounded accent-white"
+                            />
+                          </label>
+                        </>
+                      )}
+
+	                      <div className="space-y-1">
+	                        <div className="flex justify-between text-[10px]">
+	                          <span>Rotation</span>
+	                          <span>{mask.rotation.toFixed(0)}°</span>
+	                        </div>
+	                        <RotationWheelControl
+	                          value={mask.rotation}
+	                          min={-360}
+	                          max={360}
+	                          step={1}
+	                          onChange={(val) =>
+	                            setStateWithHistory(`mask_rotation:${maskJointId}`, (prev) => ({
+	                              ...prev,
+	                              scene: {
+	                                ...prev.scene,
+	                                jointMasks: {
+	                                  ...prev.scene.jointMasks,
+	                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], rotation: val },
+	                                },
+	                              },
+	                            }))
+	                          }
+	                          isDisabled={!mask.src}
+	                        />
+	                      </div>
 
                       <div className="grid grid-cols-2 gap-2">
                         <div>
@@ -2878,32 +3899,31 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                         </div>
                       </div>
 
-                      <div className="space-y-1">
-                        <div className="flex justify-between text-[10px]">
-                          <span>Rotation</span>
-                          <span>{mask.rotation.toFixed(0)}°</span>
-                        </div>
-                        <input
-                          type="range"
-                          min="-180"
-                          max="180"
-                          step="1"
-                          value={mask.rotation}
-                          onChange={(e) =>
-                            setStateWithHistory(`mask_rotation:${maskJointId}`, (prev) => ({
-                              ...prev,
-                              scene: {
-                                ...prev.scene,
-                                jointMasks: {
-                                  ...prev.scene.jointMasks,
-                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], rotation: parseFloat(e.target.value) },
-                                },
-                              },
-                            }))
-                          }
-                          className="w-full accent-white bg-[#222] h-1 rounded-full appearance-none cursor-pointer"
-                        />
-                      </div>
+	                      <div className="space-y-1">
+	                        <div className="flex justify-between text-[10px]">
+	                          <span>Rotation</span>
+	                          <span>{mask.rotation.toFixed(0)}°</span>
+	                        </div>
+	                        <RotationWheelControl
+	                          value={mask.rotation}
+	                          min={-180}
+	                          max={180}
+	                          step={1}
+	                          onChange={(val) =>
+	                            setStateWithHistory(`mask_rotation:${maskJointId}`, (prev) => ({
+	                              ...prev,
+	                              scene: {
+	                                ...prev.scene,
+	                                jointMasks: {
+	                                  ...prev.scene.jointMasks,
+	                                  [maskJointId]: { ...prev.scene.jointMasks[maskJointId], rotation: val },
+	                                },
+	                              },
+	                            }))
+	                          }
+	                          isDisabled={!mask.src}
+	                        />
+	                      </div>
 
                       <button
                         type="button"
@@ -3005,7 +4025,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                           e.stopPropagation();
                           togglePin(joint.id);
                         }}
-                              className={`p-1 rounded transition-colors ${state.activePins.includes(joint.id) ? 'text-[#ff0066]' : 'text-[#444] group-hover:text-[#888]'}`}
+                              className={`p-1 rounded transition-colors ${state.activePins.includes(joint.id) ? 'text-[#ff8800]' : 'text-[#444] group-hover:text-[#888]'}`}
                             >
                               <Anchor size={12} />
                             </button>
@@ -3041,7 +4061,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
         {/* Canvas */}
         <div 
           ref={canvasRef}
-          className={`flex-1 cursor-crosshair relative ${gridRingsBg ? 'grid-rings-viewport' : ''}`}
+          className="flex-1 cursor-crosshair relative"
           onMouseDown={() => setSelectedJointId(null)}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
@@ -3051,69 +4071,11 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
           }}
           onDrop={(e) => {
             const payload = e.dataTransfer.getData(DND_WIDGET_MIME) as WidgetKind;
-            if (payload !== 'joint_masks' && payload !== 'console') return;
+            if (payload !== 'joint_masks' && payload !== 'console' && payload !== 'camera' && payload !== 'procgen') return;
             e.preventDefault();
             spawnFloatingWidget(payload, e.clientX, e.clientY);
           }}
         >
-          {(() => {
-            const pxPerUnit = 20;
-            const headPos = getWorldPosition('head', state.joints, INITIAL_JOINTS);
-            const neckBasePos = getWorldPosition('neck_base', state.joints, INITIAL_JOINTS);
-            const headLenUnits = Math.hypot(headPos.x - neckBasePos.x, headPos.y - neckBasePos.y);
-            const headLenPx = Math.max(1, headLenUnits * 20);
-            const navelPos = getWorldPosition('navel', state.joints, INITIAL_JOINTS);
-            const centerX = canvasSize.width / 2 + navelPos.x * pxPerUnit;
-            const centerY = canvasSize.height / 2 + navelPos.y * pxPerUnit;
-
-            return (
-              <div className="absolute inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
-                <svg width={canvasSize.width} height={canvasSize.height} className="absolute inset-0">
-                  <defs>
-                    <pattern
-                      id="grid-major"
-                      width={headLenPx}
-                      height={headLenPx}
-                      patternUnits="userSpaceOnUse"
-                      x={centerX}
-                      y={centerY}
-                    >
-                      <path d={`M ${headLenPx} 0 L 0 0 0 ${headLenPx}`} fill="none" stroke="#8B008B" strokeWidth="1" opacity="0.2" />
-                    </pattern>
-                  </defs>
-
-                  {gridOverlayEnabled && (
-                    <rect x="0" y="0" width="100%" height="100%" fill="url(#grid-major)" />
-                  )}
-
-                  {gridRingsEnabled && Array.from({ length: 20 }).map((_, idx) => {
-                    const r = idx * headLenPx;
-                    if (r <= 0) return null;
-                    return (
-                      <circle
-                        key={`ring-${idx}`}
-                        cx={centerX}
-                        cy={centerY}
-                        r={r}
-                        fill="none"
-                        stroke="#006400"
-                        strokeWidth={idx % 2 === 0 ? 1.5 : 0.5}
-                        opacity={0.4}
-                      />
-                    );
-                  })}
-                  
-                  {/* Ground Plane */}
-                  <line 
-                    x1="0" y1={canvasSize.height / 2 + 16 * 20} 
-                    x2={canvasSize.width} y2={canvasSize.height / 2 + 16 * 20} 
-                    stroke="#333" strokeWidth="1" opacity="0.5"
-                  />
-                </svg>
-              </div>
-            );
-          })()}
-
           <svg
             ref={svgRef}
             width={canvasSize.width}
@@ -3128,34 +4090,62 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
           >
             <g transform={`translate(${state.viewOffset.x}, ${state.viewOffset.y}) scale(${state.viewScale})`}>
               <SystemGrid 
-                visible={gridOverlayEnabled}
-                opacity={0.15}
-                proportionalToFigure={true}
-              />
-              {/* Reference Layers */}
-              {state.scene.background.src && state.scene.background.visible && (
-                <image
-                  href={state.scene.background.src}
-                  x={state.scene.background.x}
-                  y={state.scene.background.y}
-                  width={canvasSize.width * state.scene.background.scale}
-                  height={canvasSize.height * state.scene.background.scale}
-                  preserveAspectRatio={
-                    state.scene.background.fitMode === 'none' ? 'none' :
-                    state.scene.background.fitMode === 'fill' ? 'none' :
-                    state.scene.background.fitMode === 'cover' ? 'xMidYMid slice' :
-                    'xMidYMid meet'
-                  }
-                  opacity={state.scene.background.opacity}
-                />
-              )}
-              
-              {/* Floor Plane */}
-              <line 
-                x1="-10000" y1={canvasSize.height / 2 + 16 * 20} 
-                x2="10000" y2={canvasSize.height / 2 + 16 * 20} 
-                stroke="#333" strokeWidth="1" strokeDasharray="10 5" 
-              />
+                visible={gridOverlayEnabled || gridRingsEnabled}
+                showGrid={gridOverlayEnabled}
+                showRings={gridRingsEnabled}
+                opacity={0.18}
+                plot={gridRingsBgData?.vitruvian.plot ?? null}
+                transform={gridOverlayTransform}
+	              />
+	              {/* Reference Layers */}
+	              {state.scene.background.src && state.scene.background.visible && state.scene.background.mediaType === 'image' && (
+	                <image
+	                  href={state.scene.background.src}
+	                  x={state.scene.background.x}
+	                  y={state.scene.background.y}
+	                  width={canvasSize.width * state.scene.background.scale}
+	                  height={canvasSize.height * state.scene.background.scale}
+	                  preserveAspectRatio={
+	                    state.scene.background.fitMode === 'none' ? 'none' :
+	                    state.scene.background.fitMode === 'fill' ? 'none' :
+	                    state.scene.background.fitMode === 'cover' ? 'xMidYMid slice' :
+	                    'xMidYMid meet'
+	                  }
+	                  opacity={state.scene.background.opacity}
+	                />
+	              )}
+	              {state.scene.background.src && state.scene.background.visible && state.scene.background.mediaType === 'video' && (
+	                <foreignObject
+	                  x={state.scene.background.x}
+	                  y={state.scene.background.y}
+	                  width={canvasSize.width * state.scene.background.scale}
+	                  height={canvasSize.height * state.scene.background.scale}
+	                  opacity={state.scene.background.opacity}
+	                  style={{ pointerEvents: 'none' }}
+	                >
+	                  <div style={{ width: '100%', height: '100%' }}>
+	                    <video
+	                      src={state.scene.background.src}
+	                      muted
+	                      loop
+	                      autoPlay
+	                      playsInline
+	                      style={{
+	                        width: '100%',
+	                        height: '100%',
+	                        objectFit:
+	                          state.scene.background.fitMode === 'cover'
+	                            ? 'cover'
+	                            : state.scene.background.fitMode === 'fill'
+	                              ? 'fill'
+	                              : state.scene.background.fitMode === 'none'
+	                                ? 'none'
+	                                : 'contain',
+	                      }}
+	                    />
+	                  </div>
+	                </foreignObject>
+	              )}
 
               {/* Engine Content */}
               {/* ... (Existing rendering logic like Onion Skin, Bones, etc.) ... */}
@@ -3204,6 +4194,8 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                         {jointsLayer}
                         {/* Joint Masks */}
                         {jointMasksLayer}
+                        {/* Head Mask */}
+                        {headMaskLayer}
                       </>
                     )}
 
@@ -3211,34 +4203,115 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                       <>
                         {/* Joint Masks */}
                         {jointMasksLayer}
+                        {/* Head Mask */}
+                        {headMaskLayer}
                         {/* Joints */}
                         {jointsLayer}
                       </>
                     )}
                     
-                    {/* Foreground Reference Layer */}
-                            {state.scene.foreground.src && state.scene.foreground.visible && (
-                              <image
-                        href={state.scene.foreground.src}
-                        x={state.scene.foreground.x}
-                        y={state.scene.foreground.y}
-                        width={canvasSize.width * state.scene.foreground.scale}
-                        height={canvasSize.height * state.scene.foreground.scale}
-                preserveAspectRatio={
-                  state.scene.foreground.fitMode === 'none' ? 'none' :
-                  state.scene.foreground.fitMode === 'fill' ? 'none' :
-                  state.scene.foreground.fitMode === 'cover' ? 'xMidYMid slice' :
-                  'xMidYMid meet'
-                        }
-                        opacity={state.scene.foreground.opacity}
-                      />
-                    )}
-            </g>
-          </svg>
+	                    {/* Foreground Reference Layer */}
+	                    {state.scene.foreground.src && state.scene.foreground.visible && state.scene.foreground.mediaType === 'image' && (
+	                      <image
+	                        href={state.scene.foreground.src}
+	                        x={state.scene.foreground.x}
+	                        y={state.scene.foreground.y}
+	                        width={canvasSize.width * state.scene.foreground.scale}
+	                        height={canvasSize.height * state.scene.foreground.scale}
+	                        preserveAspectRatio={
+	                          state.scene.foreground.fitMode === 'none' ? 'none' :
+	                          state.scene.foreground.fitMode === 'fill' ? 'none' :
+	                          state.scene.foreground.fitMode === 'cover' ? 'xMidYMid slice' :
+	                          'xMidYMid meet'
+	                        }
+	                        opacity={state.scene.foreground.opacity}
+	                      />
+	                    )}
+	                    {state.scene.foreground.src && state.scene.foreground.visible && state.scene.foreground.mediaType === 'video' && (
+	                      <foreignObject
+	                        x={state.scene.foreground.x}
+	                        y={state.scene.foreground.y}
+	                        width={canvasSize.width * state.scene.foreground.scale}
+	                        height={canvasSize.height * state.scene.foreground.scale}
+	                        opacity={state.scene.foreground.opacity}
+	                        style={{ pointerEvents: 'none' }}
+	                      >
+	                        <div style={{ width: '100%', height: '100%' }}>
+	                          <video
+	                            src={state.scene.foreground.src}
+	                            muted
+	                            loop
+	                            autoPlay
+	                            playsInline
+	                            style={{
+	                              width: '100%',
+	                              height: '100%',
+	                              objectFit:
+	                                state.scene.foreground.fitMode === 'cover'
+	                                  ? 'cover'
+	                                  : state.scene.foreground.fitMode === 'fill'
+	                                    ? 'fill'
+	                                    : state.scene.foreground.fitMode === 'none'
+	                                      ? 'none'
+	                                      : 'contain',
+	                            }}
+	                          />
+	                        </div>
+	                      </foreignObject>
+	                    )}
+	            </g>
+
+	            {/* Text overlays (titles/intertitles) */}
+	            {(() => {
+	              const frame = state.timeline.enabled ? timelineFrame : 0;
+	              const overlays = Array.isArray(state.scene.textOverlays) ? state.scene.textOverlays : [];
+	              const active = overlays.filter((o) => o.visible && frame >= o.startFrame && frame <= o.endFrame && (o.text || '').trim());
+	              if (active.length === 0) return null;
+	              return (
+	                <g>
+	                  {active.map((o) => {
+	                    if (o.kind === 'intertitle') {
+	                      return (
+	                        <g key={o.id}>
+	                          <rect x={0} y={0} width={canvasSize.width} height={canvasSize.height} fill="#000" opacity={0.85} />
+	                          <text
+	                            x={canvasSize.width / 2}
+	                            y={canvasSize.height / 2}
+	                            fill={o.color || '#fff'}
+	                            fontSize={Math.max(8, o.fontSize || 48)}
+	                            fontFamily="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial"
+	                            textAnchor="middle"
+	                            dominantBaseline="middle"
+	                          >
+	                            {o.text}
+	                          </text>
+	                        </g>
+	                      );
+	                    }
+	                    const anchor = o.align === 'left' ? 'start' : o.align === 'right' ? 'end' : 'middle';
+	                    const x = o.align === 'left' ? 24 : o.align === 'right' ? canvasSize.width - 24 : canvasSize.width / 2;
+	                    return (
+	                      <text
+	                        key={o.id}
+	                        x={x}
+	                        y={20}
+	                        fill={o.color || '#fff'}
+	                        fontSize={Math.max(8, o.fontSize || 32)}
+	                        fontFamily="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial"
+	                        textAnchor={anchor}
+	                      >
+	                        {o.text}
+	                      </text>
+	                    );
+	                  })}
+	                </g>
+	              );
+	            })()}
+	          </svg>
 
           {/* Floating Widgets */}
           {floatingWidgets.map((widget) => {
-            const title = widget.kind === 'console' ? 'Console' : widget.kind === 'camera' ? 'Camera' : 'Joint Masks';
+            const title = widget.kind === 'console' ? 'Console' : widget.kind === 'camera' ? 'Camera' : widget.kind === 'procgen' ? 'Procedural Generation' : 'Joint Masks';
             const headerH = 34;
             return (
               <div
@@ -3269,6 +4342,8 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                         <Terminal size={14} className="text-[#666]" />
                       ) : widget.kind === 'camera' ? (
                         <Maximize2 size={14} className="text-[#666]" />
+                      ) : widget.kind === 'procgen' ? (
+                        <Sparkles size={14} className="text-[#666]" />
                       ) : (
                         <Anchor size={14} className="text-[#666]" />
                       )}
@@ -3295,7 +4370,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                         className="p-1 rounded hover:bg-white/10 text-[#888]"
                         title="Close"
                       >
-                        <X size={14} />
+                        <X size={10} className="text-[#666]" />
                       </button>
                     </div>
                   </div>
@@ -3309,7 +4384,7 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                       const active = activeLogLevels.has(lvl);
                       const color =
                         lvl === 'error'
-                          ? 'text-red-400'
+                          ? 'text-orange-400'
                           : lvl === 'warning'
                             ? 'text-yellow-300'
                             : lvl === 'success'
@@ -3428,7 +4503,137 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
                               <span className="text-white/40">Pan:</span> MMB or Space+Drag
                             </div>
                           </div>
-            ) : (
+	            ) : widget.kind === 'procgen' ? (
+	              <div className="space-y-4">
+	                <div className="text-[10px] text-[#666]">Procedural Engine</div>
+
+	                <div className="grid grid-cols-2 gap-2">
+	                  <div>
+	                    <label className="text-[10px] text-[#666]">Mode</label>
+	                    <select
+	                      value={procgenMode}
+	                      onChange={(e) => setProcgenMode(e.target.value as ProceduralMode)}
+	                      className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                    >
+	                      <option value="walk">Walk Loop</option>
+	                      <option value="idle">Idle Loop</option>
+	                    </select>
+	                  </div>
+	                  <div>
+	                    <label className="text-[10px] text-[#666]">Strength</label>
+	                    <input
+	                      type="number"
+	                      min={0}
+	                      max={3}
+	                      step={0.1}
+	                      value={procgenStrength}
+	                      onChange={(e) => setProcgenStrength(parseFloat(e.target.value) || 0)}
+	                      className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                    />
+	                  </div>
+	                </div>
+
+	                <div>
+	                  <label className="text-[10px] text-[#666]">Cycle Frames</label>
+	                  <input
+	                    type="number"
+	                    min={2}
+	                    max={600}
+	                    step={1}
+	                    value={procgenCycleFrames}
+	                    onChange={(e) => setProcgenCycleFrames(parseInt(e.target.value || '0', 10) || 2)}
+	                    className="w-full px-2 py-1 bg-[#222] rounded text-[10px]"
+	                  />
+	                </div>
+
+	                <div className="space-y-2">
+	                  <button
+	                    type="button"
+	                    onClick={() => {
+	                      setTimelinePlaying(false);
+	                      setTimelineFrame(0);
+	                      setStateWithHistory(`procgen_bake:${procgenMode}`, (prev) => {
+	                        const frameCount = clamp(Math.floor(procgenCycleFrames), 2, 600);
+	                        const fps = Math.max(1, Math.floor(prev.timeline.clip.fps || 24));
+	                        const neutral = capturePoseSnapshot(prev.joints, 'preview');
+	                        const rawFrames = [
+	                          0,
+	                          Math.floor(frameCount * 0.25),
+	                          Math.floor(frameCount * 0.5),
+	                          Math.floor(frameCount * 0.75),
+	                          frameCount - 1,
+	                        ];
+	                        const frames = Array.from(new Set(rawFrames.map((f) => clamp(f, 0, frameCount - 1)))).sort((a, b) => a - b);
+	                        const keyframes = frames.map((f) => ({
+	                          frame: f,
+	                          pose: generateProceduralPose({
+	                            mode: procgenMode,
+	                            neutral,
+	                            frame: f,
+	                            fps,
+	                            cycleFrames: frameCount,
+	                            strength: procgenStrength,
+	                          }),
+	                        }));
+	                        if (keyframes.length >= 2) keyframes[keyframes.length - 1].pose = keyframes[0].pose;
+	                        const firstPose = keyframes[0]?.pose ?? neutral;
+	                        return {
+	                          ...prev,
+	                          joints: applyPoseSnapshotToJoints(prev.joints, firstPose),
+	                          timeline: {
+	                            ...prev.timeline,
+	                            enabled: true,
+	                            clip: {
+	                              ...prev.timeline.clip,
+	                              frameCount,
+	                              keyframes,
+	                            },
+	                          },
+	                        };
+	                      });
+	                    }}
+	                    className="w-full py-2 bg-[#2b0057] hover:bg-[#3a007a] rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all border border-[#333]"
+	                  >
+	                    Bake Loop to Timeline
+	                  </button>
+
+	                  <button
+	                    type="button"
+	                    onClick={() => {
+	                      // Generate random pose
+	                      const randomPose = Object.keys(INITIAL_JOINTS).reduce((acc, id) => {
+	                        acc[id] = {
+	                          ...INITIAL_JOINTS[id],
+	                          previewOffset: {
+	                            x: INITIAL_JOINTS[id].baseOffset.x + (Math.random() - 0.5) * 2,
+	                            y: INITIAL_JOINTS[id].baseOffset.y + (Math.random() - 0.5) * 2,
+	                          },
+	                          targetOffset: INITIAL_JOINTS[id].baseOffset,
+	                          currentOffset: INITIAL_JOINTS[id].baseOffset,
+	                        };
+	                        return acc;
+	                      }, {} as Record<string, typeof INITIAL_JOINTS[string]>);
+	                      setState((prev) => ({ ...prev, joints: randomPose }));
+	                    }}
+	                    className="w-full py-2 bg-[#222] hover:bg-[#333] rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all border border-[#333]"
+	                  >
+	                    Random Pose
+	                  </button>
+
+	                  <button
+	                    type="button"
+	                    onClick={() => setState((prev) => ({ ...prev, joints: INITIAL_JOINTS }))}
+	                    className="w-full py-2 bg-[#222] hover:bg-[#333] rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all border border-[#333]"
+	                  >
+	                    Reset to T-Pose
+	                  </button>
+
+	                  <div className="p-2 bg-white/5 rounded-md text-[9px] text-[#555] uppercase tracking-tight leading-relaxed">
+	                    Tip: Bake a loop, then export WebM (and add Titles in the sidebar).
+	                  </div>
+	                </div>
+	              </div>
+	            ) : (
               <div className="space-y-4">
                 <div className="text-[10px] text-[#666]">
                   Bone Dynamics (Rigid / Elastic / Stretch)
@@ -3475,9 +4680,9 @@ const UPDATED_CONNECTIONS: Connection[] = CONNECTIONS.map(conn => ({
               <p className="text-[10px] text-[#666] uppercase font-bold mb-2 tracking-widest">State Vector</p>
               <div className="grid grid-cols-2 gap-x-6 gap-y-1 font-mono text-xs">
                 <span className="text-[#444]">X_COORD</span>
-                <span className="text-white">{(state.joints.sacrum.currentOffset.x).toFixed(3)}</span>
+                <span className="text-white">{(state.joints.navel.currentOffset.x).toFixed(3)}</span>
                 <span className="text-[#444]">Y_COORD</span>
-                <span className="text-white">{(state.joints.sacrum.currentOffset.y).toFixed(3)}</span>
+                <span className="text-white">{(state.joints.navel.currentOffset.y).toFixed(3)}</span>
                 <span className="text-[#444]">PINS_ACT</span>
                 <span className="text-white">{state.activePins.length}</span>
               </div>

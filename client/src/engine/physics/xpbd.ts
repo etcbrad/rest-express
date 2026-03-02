@@ -289,27 +289,7 @@ export const solveXpbd = (
   for (let iter = 0; iter < iterations; iter++) {
     for (const c of constraints) {
       if (c.kind === 'distance') {
-        // Find the connection to check stretchMode
-        const conn = (c as any).connection;
-        const stretchMode = conn?.stretchMode || 'rigid';
-        
-        if (stretchMode === 'stretch') {
-          // Fully deformable: no distance constraint applied
-          continue;
-        }
-        
-        const originalCompliance = c.compliance;
-        if (stretchMode === 'elastic') {
-          // Elastic: increase compliance for soft bounce
-          c.compliance = Math.max(0.1, originalCompliance * 10);
-        }
-        
         solveDistance(ctx, c);
-        
-        // Restore compliance if it was modified
-        if (stretchMode === 'elastic') {
-          c.compliance = originalCompliance;
-        }
       }
       else if (c.kind === 'pin') solvePin(ctx, c);
       else if (c.kind === 'hingeLimit') solveHingeLimit(ctx, c);

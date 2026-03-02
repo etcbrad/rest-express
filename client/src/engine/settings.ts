@@ -1,7 +1,7 @@
 import { viewModes, type ViewModeId } from '../viewModes';
 import { clamp } from '../utils';
 import { INITIAL_JOINTS } from './model';
-import type { ControlMode, Joint, JointMask, Point, SkeletonState, ReferenceLayer, HeadMask } from './types';
+import type { ControlMode, Joint, JointMask, Point, SkeletonState, ReferenceLayer, HeadMask, TextOverlay } from './types';
 
 const isFiniteNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value);
@@ -14,9 +14,27 @@ const safePoint = (value: unknown, fallback: Point): Point => {
   return { x: safeNumber(v.x, fallback.x), y: safeNumber(v.y, fallback.y) };
 };
 
+const sanitizeRelatedJoints = (value: unknown, fallback: string[]): string[] => {
+  if (!Array.isArray(value)) return fallback;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const id = raw.trim();
+    if (!id) continue;
+    if (!(id in INITIAL_JOINTS)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 12) break;
+  }
+  return out;
+};
+
 const sanitizeJointMask = (raw: unknown, base: JointMask): JointMask => {
   if (!raw || typeof raw !== 'object') return base;
   const mask = raw as Partial<JointMask>;
+  const mode = mask.mode === 'cutout' || mask.mode === 'rubberhose' || mask.mode === 'roto' ? mask.mode : base.mode;
   return {
     src: typeof mask.src === 'string' ? mask.src : base.src,
     visible: typeof mask.visible === 'boolean' ? mask.visible : base.visible,
@@ -27,6 +45,10 @@ const sanitizeJointMask = (raw: unknown, base: JointMask): JointMask => {
     rotation: isFiniteNumber(mask.rotation) ? clamp(mask.rotation, -360, 360) : base.rotation,
     anchorX: isFiniteNumber(mask.anchorX) ? clamp(mask.anchorX, 0, 1) : base.anchorX,
     anchorY: isFiniteNumber(mask.anchorY) ? clamp(mask.anchorY, 0, 1) : base.anchorY,
+    mode,
+    lengthScale: isFiniteNumber(mask.lengthScale) ? clamp(mask.lengthScale, 0.05, 10) : base.lengthScale,
+    volumePreserve: typeof mask.volumePreserve === 'boolean' ? mask.volumePreserve : base.volumePreserve,
+    relatedJoints: sanitizeRelatedJoints(mask.relatedJoints, base.relatedJoints),
   };
 };
 
@@ -42,7 +64,11 @@ const makeDefaultJointMasks = (): Record<string, JointMask> => {
       offsetY: 0, 
       rotation: 0,
       anchorX: 0.5,
-      anchorY: 0.5
+      anchorY: 0.5,
+      mode: 'cutout',
+      lengthScale: 1.0,
+      volumePreserve: false,
+      relatedJoints: [],
     };
   }
   return out;
@@ -54,6 +80,7 @@ const sanitizeReferenceLayer = (raw: unknown, base: ReferenceLayer): ReferenceLa
   const fitMode = layer.fitMode === 'contain' || layer.fitMode === 'cover' || 
                   layer.fitMode === 'fill' || layer.fitMode === 'none' 
                   ? layer.fitMode : base.fitMode;
+  const mediaType = layer.mediaType === 'video' || layer.mediaType === 'image' ? layer.mediaType : base.mediaType;
   
   return {
     src: typeof layer.src === 'string' ? layer.src : base.src,
@@ -63,18 +90,58 @@ const sanitizeReferenceLayer = (raw: unknown, base: ReferenceLayer): ReferenceLa
     y: safeNumber(layer.y, base.y),
     scale: isFiniteNumber(layer.scale) ? clamp(layer.scale, 0.01, 20) : base.scale,
     fitMode,
+    mediaType,
+    videoStart: isFiniteNumber(layer.videoStart) ? clamp(layer.videoStart, 0, 60 * 60) : base.videoStart,
+    videoRate: isFiniteNumber(layer.videoRate) ? clamp(layer.videoRate, 0.05, 4) : base.videoRate,
   };
+};
+
+const sanitizeTextOverlays = (raw: unknown, frameCount: number): TextOverlay[] => {
+  if (!Array.isArray(raw)) return [];
+  const out: TextOverlay[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const o = item as Partial<TextOverlay> & Record<string, unknown>;
+    const kind = o.kind === 'intertitle' || o.kind === 'title' ? o.kind : 'title';
+    const align = o.align === 'left' || o.align === 'right' || o.align === 'center' ? o.align : 'center';
+    const startFrame = isFiniteNumber(o.startFrame) ? clamp(Math.floor(o.startFrame), 0, frameCount - 1) : 0;
+    const endFrame = isFiniteNumber(o.endFrame) ? clamp(Math.floor(o.endFrame), startFrame, frameCount - 1) : frameCount - 1;
+    const fontSize = isFiniteNumber(o.fontSize) ? clamp(o.fontSize, 8, 160) : kind === 'intertitle' ? 48 : 32;
+    const id = typeof o.id === 'string' && o.id.trim() ? o.id : `overlay_${i}`;
+    out.push({
+      id,
+      kind,
+      text: typeof o.text === 'string' ? o.text : '',
+      visible: typeof o.visible === 'boolean' ? o.visible : true,
+      startFrame,
+      endFrame,
+      fontSize,
+      color: typeof o.color === 'string' && o.color.trim() ? o.color : '#ffffff',
+      align,
+    });
+  }
+  return out;
 };
 
 const sanitizeHeadMask = (raw: unknown, base: HeadMask): HeadMask => {
   if (!raw || typeof raw !== 'object') return base;
   const mask = raw as Partial<HeadMask>;
+  const mode = mask.mode === 'cutout' || mask.mode === 'rubberhose' || mask.mode === 'roto' ? mask.mode : base.mode;
   
   return {
     src: typeof mask.src === 'string' ? mask.src : base.src,
     visible: typeof mask.visible === 'boolean' ? mask.visible : base.visible,
     opacity: isFiniteNumber(mask.opacity) ? clamp(mask.opacity, 0, 1) : base.opacity,
     scale: isFiniteNumber(mask.scale) ? clamp(mask.scale, 0.01, 20) : base.scale,
+    offsetX: isFiniteNumber(mask.offsetX) ? clamp(mask.offsetX, -5000, 5000) : base.offsetX,
+    offsetY: isFiniteNumber(mask.offsetY) ? clamp(mask.offsetY, -5000, 5000) : base.offsetY,
+    rotation: isFiniteNumber(mask.rotation) ? clamp(mask.rotation, -360, 360) : base.rotation,
+    anchorX: isFiniteNumber(mask.anchorX) ? clamp(mask.anchorX, 0, 1) : base.anchorX,
+    anchorY: isFiniteNumber(mask.anchorY) ? clamp(mask.anchorY, 0, 1) : base.anchorY,
+    mode,
+    lengthScale: isFiniteNumber(mask.lengthScale) ? clamp(mask.lengthScale, 0.05, 10) : base.lengthScale,
+    volumePreserve: typeof mask.volumePreserve === 'boolean' ? mask.volumePreserve : base.volumePreserve,
   };
 };
 
@@ -102,17 +169,18 @@ export const makeDefaultState = (): SkeletonState => {
   return {
     joints,
     mirroring: true,
-    bendEnabled: true,
-    stretchEnabled: false,
+    bendEnabled: false, // Disable bending for pure rigid FK
+    stretchEnabled: false, // Ensure stretching is disabled by default
     leadEnabled: true,
-    hardStop: false,
-    activePins: ['sacrum'],
+    hardStop: true, // Enable hard stops for rigid joint limits
+    activePins: ['navel'],
     showJoints: true,
     jointsOverMasks: false,
-    viewMode: '32-bitruvius',
-    controlMode: 'Hybrid',
-    rigidity: 'realistic',
-    snappiness: 0.35,
+    viewMode: '2D',
+    controlMode: 'FK', // Default to FK mode for rigid behavior
+    rigidity: 'cardboard', // Most rigid setting by default
+    physicsMode: '2D',
+    snappiness: 1.0, // Maximum snappiness for crisp rigid movement
     viewScale: 1.0,
     viewOffset: { x: 0, y: 0 },
     timeline: {
@@ -138,6 +206,9 @@ export const makeDefaultState = (): SkeletonState => {
         y: 0,
         scale: 1.0,
         fitMode: 'contain',
+        mediaType: 'image',
+        videoStart: 0,
+        videoRate: 1,
       },
       foreground: {
         src: null,
@@ -147,6 +218,9 @@ export const makeDefaultState = (): SkeletonState => {
         y: 0,
         scale: 1.0,
         fitMode: 'contain',
+        mediaType: 'image',
+        videoStart: 0,
+        videoRate: 1,
       },
       headMask: {
         src: null,
@@ -155,8 +229,15 @@ export const makeDefaultState = (): SkeletonState => {
         scale: 1.0,
         offsetX: 0,
         offsetY: 0,
+        rotation: 0,
+        anchorX: 0.5,
+        anchorY: 0.5,
+        mode: 'cutout',
+        lengthScale: 1.0,
+        volumePreserve: false,
       },
       jointMasks: makeDefaultJointMasks(),
+      textOverlays: [],
     },
   };
 };
@@ -180,6 +261,7 @@ export const sanitizeState = (rawState: unknown): SkeletonState => {
   const viewScale = isFiniteNumber(raw.viewScale) ? clamp(raw.viewScale, 0.1, 10.0) : base.viewScale;
   const viewOffset = safePoint(raw.viewOffset, base.viewOffset);
   const rigidity = (raw.rigidity === 'cardboard' || raw.rigidity === 'rubberhose' || raw.rigidity === 'realistic') ? raw.rigidity : base.rigidity;
+  const physicsMode = (raw.physicsMode === '2D' || raw.physicsMode === '3D') ? raw.physicsMode : base.physicsMode;
 
   const activePins = Array.isArray(raw.activePins)
     ? Array.from(
@@ -241,6 +323,7 @@ export const sanitizeState = (rawState: unknown): SkeletonState => {
   for (const id of Object.keys(INITIAL_JOINTS)) {
     jointMasks[id] = sanitizeJointMask(rawJointMasks[id], base.scene.jointMasks[id]);
   }
+  const textOverlays = sanitizeTextOverlays(rawScene?.textOverlays, frameCount);
   
   return {
     joints: sanitizeJoints(raw.joints),
@@ -255,6 +338,7 @@ export const sanitizeState = (rawState: unknown): SkeletonState => {
     viewMode,
     controlMode,
     rigidity,
+    physicsMode,
     snappiness,
     timeline: {
       enabled: typeof rawTimeline?.enabled === 'boolean' ? rawTimeline.enabled : base.timeline.enabled,
@@ -275,6 +359,7 @@ export const sanitizeState = (rawState: unknown): SkeletonState => {
       foreground: sanitizeReferenceLayer(rawScene?.foreground, base.scene.foreground),
       headMask: sanitizeHeadMask(rawScene?.headMask, base.scene.headMask),
       jointMasks,
+      textOverlays,
     },
     viewScale,
     viewOffset,

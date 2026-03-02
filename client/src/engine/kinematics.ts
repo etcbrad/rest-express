@@ -35,7 +35,7 @@ export const getWorldPosition = (
     if (visited.has(currentId)) break;
     visited.add(currentId);
 
-    const joint = joints[currentId];
+    const joint: Joint | undefined = joints[currentId];
     if (!joint) break;
 
     const base = fallbackJoints[currentId];
@@ -56,7 +56,7 @@ export const getWorldPosition = (
     x += offset.x;
     y += offset.y;
 
-    const parentId = joint.parent;
+    const parentId: string | null = joint.parent;
     if (!parentId || !joints[parentId]) break;
     currentId = parentId;
   }
@@ -78,7 +78,7 @@ export const getWorldPositionFromOffsets = (
     if (visited.has(currentId)) break;
     visited.add(currentId);
 
-    const joint = baseJoints[currentId];
+    const joint: Joint | undefined = baseJoints[currentId];
     if (!joint) break;
 
     const offset = offsets[currentId] ?? joint.baseOffset;
@@ -87,7 +87,7 @@ export const getWorldPositionFromOffsets = (
     x += safe.x;
     y += safe.y;
 
-    const parentId = joint.parent;
+    const parentId: string | null = joint.parent;
     if (!parentId || !baseJoints[parentId]) break;
     currentId = parentId;
   }

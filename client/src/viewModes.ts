@@ -1,4 +1,4 @@
-export type ViewModeId = 'default' | '8-bitruvius' | '16-bitruvius' | '32-bitruvius' | 'noir' | 'skeletal' | 'lotte';
+export type ViewModeId = 'default' | '8-bitruvius' | '16-bitruvius' | '32-bitruvius' | 'noir' | 'skeletal' | 'lotte' | '3D' | '2D' | 'nosferatu';
 
 export interface ViewModeOption {
   id: ViewModeId;
@@ -13,4 +13,7 @@ export const viewModes: ViewModeOption[] = [
   { id: 'noir', label: 'Noir' },
   { id: 'skeletal', label: 'Skeletal' },
   { id: 'lotte', label: 'Lotte' },
+  { id: '3D', label: '3D Physics (Pure FK)' },
+  { id: '2D', label: '2D Physics' },
+  { id: 'nosferatu', label: 'Nosferatu' },
 ];
