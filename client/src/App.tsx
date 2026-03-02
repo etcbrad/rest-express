@@ -35,16 +35,16 @@ import { downloadSvg } from './engine/export/svg';
 import { downloadPngFromSvg } from './engine/export/png';
 import { exportAsWebm } from './engine/export/video';
 import { applyPoseSnapshotToJoints, capturePoseSnapshot, sampleClipPose } from './engine/timeline';
-import { getGhostFrames } from './engine/onionSkin';
 import { makeDefaultState, sanitizeState, sanitizeJoints } from './engine/settings';
 import { CONNECTIONS, INITIAL_JOINTS } from './engine/model';
-import { shouldRunPosePhysics, stepPosePhysics } from './engine/physics';
+import { shouldRunPosePhysics, stepPosePhysics } from './engine/physics/posePhysics';
 import { generateProceduralPose, type ProceduralMode } from './engine/procedural';
 import { HelpTip } from './components/HelpTip';
 import { RotationWheelControl } from '@/components/RotationWheelControl';
 
 const LOCAL_STORAGE_KEY = 'bitruvius_state';
 const IMAGE_CACHE_KEY = 'bitruvius_image_cache';
+const BACKGROUND_COLOR_KEY = 'bitruvius_background_color';
 const BUILD_ID = 'joint-masks-drag-2026-02-28';
 const DND_WIDGET_MIME = 'text/bitruvius-widget';
 
@@ -296,7 +296,11 @@ return makeDefaultState();
   const [gridRingsBgData, setGridRingsBgData] = useState<GridRingsBackgroundData | null>(null);
 	  const [gridRingsEnabled, setGridRingsEnabled] = useState(true);
 	  const [gridOverlayEnabled, setGridOverlayEnabled] = useState(true);
-	  const [backgroundColor, setBackgroundColor] = useState('#0a0a0a');
+	  const [backgroundColor, setBackgroundColor] = useState(() => {
+    // Load saved background color or use 25% gray default
+    const saved = localStorage.getItem(BACKGROUND_COLOR_KEY);
+    return saved || '#404040'; // 25% gray default
+  });
 	  const [procgenMode, setProcgenMode] = useState<ProceduralMode>('walk');
 	  const [procgenCycleFrames, setProcgenCycleFrames] = useState(48);
 	  const [procgenStrength, setProcgenStrength] = useState(1);
@@ -400,13 +404,21 @@ return makeDefaultState();
     }
   }, [state.viewMode]);
 
-  // Handle Nosferatu mode styling
+  // Save background color to localStorage when it changes
+  useEffect(() => {
+    localStorage.setItem(BACKGROUND_COLOR_KEY, backgroundColor);
+  }, [backgroundColor]);
+
+  // Handle Nosferatu mode styling - only set background if user hasn't changed it
   useEffect(() => {
     if (state.viewMode === 'nosferatu') {
-      setBackgroundColor('#000000'); // Black background
-    } else {
-      setBackgroundColor('#0a0a0a'); // Default background
+      // Only change to black if user is still using the default background
+      const savedColor = localStorage.getItem(BACKGROUND_COLOR_KEY);
+      if (!savedColor || savedColor === '#404040') {
+        setBackgroundColor('#000000');
+      }
     }
+    // Note: We don't reset the background when leaving nosferatu mode to preserve user choice
   }, [state.viewMode]);
 
   const setStateWithHistory = useCallback(
@@ -2067,6 +2079,36 @@ return makeDefaultState();
                         ))}
                       </div>
                     </section>
+
+            <section>
+              <div className="flex items-center gap-2 mb-4 text-[#666]">
+                <Settings2 size={14} />
+                <h2 className="text-[10px] font-bold uppercase tracking-widest">Background</h2>
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={backgroundColor}
+                    onChange={(e) => setBackgroundColor(e.target.value)}
+                    className="w-8 h-8 rounded border border-[#333] bg-transparent cursor-pointer"
+                  />
+                  <input
+                    type="text"
+                    value={backgroundColor}
+                    onChange={(e) => setBackgroundColor(e.target.value)}
+                    className="flex-1 px-2 py-1 bg-[#222] rounded text-[10px] border border-white/5 font-mono"
+                    placeholder="#404040"
+                  />
+                </div>
+                <button
+                  onClick={() => setBackgroundColor('#404040')}
+                  className="w-full py-1 px-2 bg-[#222] hover:bg-[#333] rounded text-[10px] font-bold uppercase transition-all"
+                >
+                  Reset to Default
+                </button>
+              </div>
+            </section>
 
               <section>
                 <div className="flex items-center gap-2 mb-4 text-[#666]">
